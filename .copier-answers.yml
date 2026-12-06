@@ -1,0 +1,9 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: v0.3.1
+_src_path: https://github.com/Misty02600/nonebot-plugin-template.git
+author_email: xiao02600@gmail.com
+author_name: Misty02600
+copyright_year: 2026
+module_name: nonebot_plugin_steam_info_next
+repo_name: nonebot-plugin-steam-info-next
+repo_owner: Misty02600

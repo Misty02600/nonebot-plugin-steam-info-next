@@ -1,0 +1,75 @@
+[project]
+name = "nonebot-plugin-steam-info-next"
+version = "0.1.0"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Misty02600", email = "xiao02600@gmail.com" }]
+dependencies = [
+  # "httpx>=0.27.0,<1.0.0",
+  # "nonebot-plugin-alconna>=0.60.0,<1.0.0",    # 跨平台命令解析拓展
+  # "nonebot-plugin-apscheduler>=0.5.0,<1.0.0", # 定时任务
+  # "nonebot-plugin-localstore>=0.7.4,<1.0.0",  # 存储文件
+  # "nonebot-plugin-uninfo>=0.10.0,<1.0.0",     # 多平台用户信息获取
+  # "nonebot-adapter-onebot>=2.4.6,<3.0.0",
+  "nonebot2>=2.4.2,<3.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Misty02600/nonebot-plugin-steam-info-next"
+Issues = "https://github.com/Misty02600/nonebot-plugin-steam-info-next/issues"
+Repository = "https://github.com/Misty02600/nonebot-plugin-steam-info-next.git"
+
+[dependency-groups]
+dev = [
+  "commitizen>=4.1.0,<5.0.0",
+  "git-cliff>=2.11.0,<3.0.0",
+  "nb-cli>=1.7.0,<2.0.0",
+  "prek>=0.4.8,<1.0.0",
+  { include-group = "lint" },
+  { include-group = "test" },
+  { include-group = "type" },
+]
+lint = [
+  "ruff>=0.14.13,<1.0.0",
+]
+test = [
+  "pytest>=9.0.0,<10.0.0",
+  "nonebot-adapter-onebot>=2.4.6,<3.0.0",
+  "nonebot2[fastapi]>=2.4.4,<3.0.0",
+  "nonebug>=0.4.3,<1.0.0",
+  "pytest-asyncio>=1.3.0,<1.4.0",
+]
+type = [
+  "basedpyright>=1.16.0,<2.0.0",
+]
+
+[tool.nonebot.plugins]
+"nonebot-plugin-steam-info-next" = ["nonebot_plugin_steam_info_next"]
+
+[tool.nonebot.adapters]
+nonebot-adapter-onebot = [
+  { name = "OneBot V11", module_name = "nonebot.adapters.onebot.v11" },
+]
+
+[build-system]
+requires = ["uv_build>=0.10.0,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "nonebot_plugin_steam_info_next"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib", "--strict-markers", "--tb=short", "-ra"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+
+[tool.commitizen]
+name = "cz_conventional_commits"
+version_provider = "pep621"
+tag_format = "v$version"
+annotated_tag = true
+major_version_zero = true # 允许 0.x.x 版本号
