@@ -36,7 +36,7 @@ STEAM_API_KEY=["你的 Steam Web API Key"]
 | `steaminfo [@某人/ID]` | `steam信息` | 渲染 Steam 个人主页卡片 | 成员 |
 | `steamenable` | `启用steam` | 启用当前场景 Steam 播报 | 管理员 |
 | `steamdisable` | `禁用steam` | 禁用当前场景 Steam 播报 | 管理员 |
-| `steamupdate <名称> <图片>` | `更新群信息` | 更新当前场景的展示名称与头像 | 成员 |
+| `steamupdate <名称> <图片>` | `更新群信息` | 更新当前场景的展示名称与头像 | 管理员 |
 | `steamhelp` | `steam帮助` | 查看帮助说明 | 成员 |
 
 ## 开发与校验

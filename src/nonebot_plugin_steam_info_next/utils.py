@@ -11,7 +11,7 @@ STEAM_ID_OFFSET = 76561197960265728
 def parse_steam_id(raw: str) -> str | None:
     """将 Steam 好友代码或 64 位 Steam ID 统一解析为 64 位字符串。"""
     cleaned = raw.strip()
-    if not cleaned.isdigit():
+    if not (cleaned.isascii() and cleaned.isdecimal()):
         return None
     value = int(cleaned)
     if value <= 0:

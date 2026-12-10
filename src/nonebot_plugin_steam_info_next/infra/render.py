@@ -176,25 +176,13 @@ class SteamCardRenderer:
                     )
 
                 if gaming_layout:
-                    name_class = "name-gaming"
-                    detail_class = "detail-gaming"
-                    bar_class = "accent-bar-gaming"
-                    detail_text = item.game_name or item.status
+                    style, detail_text = "gaming", item.game_name or item.status
                 elif item.personastate == 3:
-                    name_class = "name-away"
-                    detail_class = "detail-away"
-                    bar_class = "accent-bar-away"
-                    detail_text = item.status
+                    style, detail_text = "away", item.status
                 elif item.personastate != 0:
-                    name_class = "name-online"
-                    detail_class = "detail-online"
-                    bar_class = "accent-bar-online"
-                    detail_text = item.status
+                    style, detail_text = "online", item.status
                 else:
-                    name_class = "name-offline"
-                    detail_class = "detail-offline"
-                    bar_class = ""
-                    detail_text = item.status
+                    style, detail_text = "offline", item.status
 
                 rows.append(
                     {
@@ -203,37 +191,26 @@ class SteamCardRenderer:
                         "avatar_frame_src": frame_src,
                         "game_icon_src": game_icon_src,
                         "badge_src": badge_src,
-                        "bar_class": bar_class,
-                        "name_class": name_class,
-                        "detail_class": detail_class,
+                        "bar_class": ""
+                        if style == "offline"
+                        else f"accent-bar-{style}",
+                        "name_class": f"name-{style}",
+                        "detail_class": f"detail-{style}",
                         "display_name": format_display_name(item.name, item.nickname),
                         "detail_text": detail_text,
                     }
                 )
             return rows
 
-        sections: list[dict[str, Any]] = []
-        if gaming_items:
-            sections.append(
-                {
-                    "title": "游戏中",
-                    "rows": build_rows(gaming_items, gaming_layout=True),
-                }
+        sections = [
+            {"title": title, "rows": build_rows(items, gaming_layout=gaming_layout)}
+            for title, items, gaming_layout in (
+                ("游戏中", gaming_items, True),
+                ("在线好友", online_items, False),
+                ("离线", offline_items, False),
             )
-        if online_items:
-            sections.append(
-                {
-                    "title": "在线好友",
-                    "rows": build_rows(online_items, gaming_layout=False),
-                }
-            )
-        if offline_items:
-            sections.append(
-                {
-                    "title": "离线",
-                    "rows": build_rows(offline_items, gaming_layout=False),
-                }
-            )
+            if items
+        ]
 
         context = {
             "parent_avatar_src": "img://parent",
@@ -305,12 +282,12 @@ class SteamCardRenderer:
 
             completed = game.completed_achievements
             total = game.total_achievements
-            has_achievements = completed is not None and total is not None and total > 0
-            percent = (
-                min(100, round(completed * 100 / total))
-                if has_achievements and completed is not None and total
-                else 0
-            )
+            if completed is not None and total is not None and total > 0:
+                has_achievements = True
+                percent = min(100, round(completed * 100 / total))
+            else:
+                has_achievements = False
+                percent = 0
             games.append(
                 {
                     "header_src": header_src,

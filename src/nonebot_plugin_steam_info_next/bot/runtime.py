@@ -13,6 +13,7 @@ from ..infra.render import SteamCardRenderer
 from ..infra.steam_client import SteamAPIClient
 from ..infra.storage import SceneStore
 from ..services import SteamInfoState
+from .availability import SceneAvailability
 
 
 @cache
@@ -45,6 +46,11 @@ def get_steam_client() -> SteamAPIClient:
 @cache
 def get_steam_state() -> SteamInfoState:
     return SteamInfoState()
+
+
+@cache
+def get_availability() -> SceneAvailability:
+    return SceneAvailability()
 
 
 def _resolve_font_path(raw: str) -> Path:

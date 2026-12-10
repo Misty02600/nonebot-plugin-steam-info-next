@@ -26,11 +26,6 @@ class SteamInfoState:
     def __init__(self) -> None:
         self._players: dict[str, TrackedPlayer] = {}
 
-    @property
-    def players(self) -> dict[str, TrackedPlayer]:
-        """当前所有在跟踪玩家的只读视图。"""
-        return self._players
-
     def update(
         self,
         players: Sequence[PlayerSummary],

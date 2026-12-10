@@ -1,0 +1,89 @@
+"""按平台维护进程内场景可达性快照与投递目标解析。"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+
+from nonebot.adapters import Bot
+from nonebot.log import logger
+from nonebot_plugin_alconna import Target
+from nonebot_plugin_uninfo import SceneType, get_interface
+from nonebot_plugin_uniref import (
+    SceneKind,
+    SceneRef,
+    TargetUnavailableError,
+    ref_to_target,
+)
+
+_SUPPORTED_SCENE_TYPES: tuple[tuple[SceneKind, SceneType], ...] = (
+    (SceneKind.GROUP, SceneType.GROUP),
+    (SceneKind.CHANNEL_TEXT, SceneType.CHANNEL_TEXT),
+)
+
+
+class SceneAvailability:
+    """按平台（每平台单 Bot）维护进程内场景可达快照。
+
+    首次连接时分别枚举 GROUP 与 CHANNEL_TEXT；由于 Uninfo 的 get_scenes() 对
+    不支持枚举或不支持的场景类型均静默返回空列表，空结果与查询异常一律记为 None
+    （未知，不拦截轮询与发送），且绝不修改持久化配置。
+    """
+
+    def __init__(self) -> None:
+        self.snapshots: dict[str, dict[SceneKind, set[str] | None]] = {}
+
+    async def initialize(self, bot: Bot) -> bool:
+        """在 Bot 连接时记录该平台可达场景列表；同平台重连不重复拉取。"""
+        adapter_name = bot.adapter.get_name()
+        if adapter_name in self.snapshots:
+            return False
+
+        by_kind: dict[SceneKind, set[str] | None] = {
+            kind: None for kind, _ in _SUPPORTED_SCENE_TYPES
+        }
+        self.snapshots[adapter_name] = by_kind
+
+        interface = get_interface(bot)
+        if interface is None:
+            logger.warning(f"适配器 {adapter_name} 无法获取 Steam 场景列表，按未知处理")
+            return True
+
+        for kind, scene_type in _SUPPORTED_SCENE_TYPES:
+            try:
+                scenes = await interface.get_scenes(scene_type)
+            except Exception as exc:
+                logger.warning(
+                    f"查询适配器 {adapter_name} Steam 场景列表失败，按未知处理: {exc!r}"
+                )
+                continue
+            matched = {scene.id for scene in scenes if scene.type == scene_type}
+            # 空列表无法区分“平台不支持该类型枚举”与“未加群”，统一视为未知不拦截。
+            by_kind[kind] = matched or None
+        return True
+
+    def mark_reachable(self, adapter_name: str, kind: SceneKind, scene_id: str) -> None:
+        """收到运行期群/频道命令时，将该场景补录进已有可达快照。"""
+        by_kind = self.snapshots.get(adapter_name)
+        if by_kind is None:
+            return
+        known = by_kind.get(kind)
+        if known is not None:
+            known.add(scene_id)
+
+    def resolve_delivery(
+        self, scene: SceneRef, bots: Iterable[Bot]
+    ) -> tuple[Bot, Target] | None:
+        """按每平台单 Bot 边界解析当前可达且兼容的唯一发送 Bot 与 Target。"""
+        for bot in bots:
+            adapter_name = bot.adapter.get_name()
+            by_kind = self.snapshots.get(adapter_name)
+            if by_kind is None:
+                continue
+            try:
+                target = ref_to_target(scene, bot=bot)
+            except TargetUnavailableError:
+                continue
+            snapshot = by_kind.get(scene.type)
+            if snapshot is None or target.id in snapshot:
+                return bot, target
+        return None

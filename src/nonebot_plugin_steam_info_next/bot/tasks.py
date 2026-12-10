@@ -1,9 +1,8 @@
-"""定时轮询、连接生命周期钩子、场景可达性快照与主动播报投递。"""
+"""定时轮询、连接生命周期钩子与主动播报投递。"""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
 from dataclasses import dataclass
 
 import nonebot
@@ -12,14 +11,7 @@ from nonebot.exception import ActionFailed
 from nonebot.log import logger
 from nonebot_plugin_alconna import Image, SerializeFailed, Target, Text, UniMessage
 from nonebot_plugin_apscheduler import scheduler
-from nonebot_plugin_uninfo import SceneType, get_interface
-from nonebot_plugin_uniref import (
-    SceneKind,
-    SceneRef,
-    TargetUnavailableError,
-    encode_ref,
-    ref_to_target,
-)
+from nonebot_plugin_uniref import SceneRef, encode_ref
 
 from ..models import TrackedPlayer
 from ..services import (
@@ -29,6 +21,7 @@ from ..services import (
 )
 from .runtime import (
     close_resources,
+    get_availability,
     get_config,
     get_renderer,
     get_steam_client,
@@ -36,87 +29,12 @@ from .runtime import (
     get_store,
 )
 
-_SUPPORTED_SCENE_TYPES: tuple[tuple[SceneKind, SceneType], ...] = (
-    (SceneKind.GROUP, SceneType.GROUP),
-    (SceneKind.CHANNEL_TEXT, SceneType.CHANNEL_TEXT),
-)
-
-
-class SceneAvailability:
-    """按平台（每平台单 Bot）维护进程内场景可达快照。
-
-    首次连接时分别枚举 GROUP 与 CHANNEL_TEXT；由于 Uninfo 的 get_scenes() 对
-    不支持枚举或不支持的场景类型均静默返回空列表，空结果与查询异常一律记为 None
-    （未知，不拦截轮询与发送），且绝不修改持久化配置。
-    """
-
-    def __init__(self) -> None:
-        self.snapshots: dict[str, dict[SceneKind, set[str] | None]] = {}
-
-    async def initialize(self, bot: Bot) -> bool:
-        """在 Bot 连接时记录该平台可达场景列表；同平台重连不重复拉取。"""
-        adapter_name = bot.adapter.get_name()
-        if adapter_name in self.snapshots:
-            return False
-
-        by_kind: dict[SceneKind, set[str] | None] = {
-            kind: None for kind, _ in _SUPPORTED_SCENE_TYPES
-        }
-        self.snapshots[adapter_name] = by_kind
-
-        interface = get_interface(bot)
-        if interface is None:
-            logger.warning(f"适配器 {adapter_name} 无法获取 Steam 场景列表，按未知处理")
-            return True
-
-        for kind, scene_type in _SUPPORTED_SCENE_TYPES:
-            try:
-                scenes = await interface.get_scenes(scene_type)
-            except Exception as exc:
-                logger.warning(
-                    f"查询适配器 {adapter_name} Steam 场景列表失败，按未知处理: {exc!r}"
-                )
-                continue
-            matched = {scene.id for scene in scenes if scene.type == scene_type}
-            # 空列表无法区分“平台不支持该类型枚举”与“未加群”，统一视为未知不拦截。
-            by_kind[kind] = matched or None
-        return True
-
-    def mark_reachable(self, adapter_name: str, kind: SceneKind, scene_id: str) -> None:
-        """收到运行期群/频道命令时，将该场景补录进已有可达快照。"""
-        by_kind = self.snapshots.get(adapter_name)
-        if by_kind is None:
-            return
-        known = by_kind.get(kind)
-        if known is not None:
-            known.add(scene_id)
-
-    def resolve_delivery(
-        self, scene: SceneRef, bots: Iterable[Bot]
-    ) -> tuple[Bot, Target] | None:
-        """按每平台单 Bot 边界解析当前可达且兼容的唯一发送 Bot 与 Target。"""
-        for bot in bots:
-            adapter_name = bot.adapter.get_name()
-            by_kind = self.snapshots.get(adapter_name)
-            if by_kind is None:
-                continue
-            try:
-                target = ref_to_target(scene, bot=bot)
-            except TargetUnavailableError:
-                continue
-            snapshot = by_kind.get(scene.type)
-            if snapshot is None or target.id in snapshot:
-                return bot, target
-        return None
-
 
 @dataclass(slots=True)
 class _SceneSelection:
     scene: SceneRef
     steam_ids: list[str]
     adapter_name: str
-    bot: Bot
-    target: Target
 
 
 @dataclass(slots=True)
@@ -125,7 +43,6 @@ class _SceneBaseline:
     players: list[TrackedPlayer]
 
 
-availability = SceneAvailability()
 baselines: dict[SceneRef, _SceneBaseline] = {}
 skipped_scenes: set[SceneRef] = set()
 cycle_lock = asyncio.Lock()
@@ -136,8 +53,8 @@ async def broadcast_steam_info(
     old_players: list[TrackedPlayer],
     new_players: list[TrackedPlayer],
     *,
-    bot: Bot | None = None,
-    target: Target | None = None,
+    bot: Bot,
+    target: Target,
 ) -> bool:
     """比较单个场景的新旧好友状态并向已确认目标发送播报消息。"""
     scene_store = get_store()
@@ -149,13 +66,11 @@ async def broadcast_steam_info(
         return False
 
     text_content = format_play_changes(changes)
-    if not text_content:
-        return False
-
     cfg = get_config()
     client = get_steam_client()
     renderer = get_renderer()
     nicknames = scene_store.get_nicknames(scene)
+    image_bytes: bytes | None = None
 
     if cfg.steam_broadcast_type == "all":
         friends = await build_friend_status_items(
@@ -165,26 +80,23 @@ async def broadcast_steam_info(
         image_bytes = await renderer.render_friends_status(
             parent_avatar, parent_name, friends
         )
-        uni_msg = UniMessage([Text(text_content), Image(raw=image_bytes)])
     elif cfg.steam_broadcast_type == "part":
         start_items = await build_start_gaming_items(changes, client, nicknames)
         if start_items:
             image_bytes = await renderer.render_start_gaming(start_items)
-            uni_msg = UniMessage([Text(text_content), Image(raw=image_bytes)])
-        else:
-            uni_msg = UniMessage([Text(text_content)])
-    else:
-        uni_msg = UniMessage([Text(text_content)])
 
     # 渲染期间若被禁用，取消投递过期消息。
     if scene_store.is_disabled(scene):
         return False
 
-    resolved_target = target or (
-        ref_to_target(scene, bot=bot) if bot is not None else ref_to_target(scene)
+    uni_msg = (
+        UniMessage([Text(text_content), Image(raw=image_bytes)])
+        if image_bytes is not None
+        else UniMessage([Text(text_content)])
     )
+
     try:
-        await uni_msg.send(target=resolved_target, bot=bot)
+        await uni_msg.send(target=target, bot=bot)
     except (ActionFailed, SerializeFailed) as exc:
         logger.warning(f"向场景 {encode_ref(scene)} 发送 Steam 播报失败: {exc!r}")
         return False
@@ -199,9 +111,9 @@ def collect_scenes() -> list[_SceneSelection]:
     online_bots = list(nonebot.get_bots().values())
     selected: list[_SceneSelection] = []
 
+    availability = get_availability()
     for scene in enabled:
         delivery = availability.resolve_delivery(scene, online_bots)
-        steam_ids = scene_store.get_all_steam_ids(scene)
         if delivery is None:
             if scene not in skipped_scenes:
                 logger.info(
@@ -209,13 +121,14 @@ def collect_scenes() -> list[_SceneSelection]:
                 )
                 skipped_scenes.add(scene)
             continue
+        steam_ids = scene_store.get_all_steam_ids(scene)
         if not steam_ids:
             continue
         if scene in skipped_scenes:
             logger.info(f"场景 {encode_ref(scene)} 恢复可达，首轮仅建立基线")
             skipped_scenes.discard(scene)
 
-        bot, target = delivery
+        bot, _ = delivery
         adapter_name = bot.adapter.get_name()
         previous = baselines.get(scene)
         if previous and previous.adapter_name != adapter_name:
@@ -225,8 +138,6 @@ def collect_scenes() -> list[_SceneSelection]:
                 scene=scene,
                 steam_ids=steam_ids,
                 adapter_name=adapter_name,
-                bot=bot,
-                target=target,
             )
         )
 
@@ -270,6 +181,7 @@ async def run_cycle(*, warmup_only: bool = False) -> None:
     steam_state.update(summaries, active_ids=active_ids)
 
     online_bots = list(nonebot.get_bots().values())
+    availability = get_availability()
     for index, item in enumerate(selected):
         scene = item.scene
         delivery = availability.resolve_delivery(scene, online_bots)
@@ -315,7 +227,7 @@ async def run_cycle(*, warmup_only: bool = False) -> None:
 async def initialize_bot(bot: Bot) -> None:
     """Bot 连接时初始化本平台场景名单并按配置预热基线。"""
     async with cycle_lock:
-        await availability.initialize(bot)
+        await get_availability().initialize(bot)
         if not get_config().steam_disable_broadcast_on_startup:
             await run_cycle(warmup_only=True)
 

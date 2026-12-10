@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -47,7 +48,8 @@ def _fake_interface(scenes: list[SimpleNamespace], *, error: Exception | None = 
 
 
 @pytest.fixture
-def task_rig(monkeypatch: pytest.MonkeyPatch, scene_store, identities):
+def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, identities):
+    from nonebot_plugin_steam_info_next.bot import availability as availability_mod
     from nonebot_plugin_steam_info_next.bot import tasks
     from nonebot_plugin_steam_info_next.services import SteamInfoState
 
@@ -63,8 +65,8 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, scene_store, identities):
     bots = {discord.self_id: discord, qq.self_id: qq}
     monkeypatch.setattr(tasks.nonebot, "get_bots", lambda: bots)
 
-    availability = tasks.SceneAvailability()
-    monkeypatch.setattr(tasks, "availability", availability)
+    availability = availability_mod.SceneAvailability()
+    monkeypatch.setattr(tasks, "get_availability", lambda: availability)
     monkeypatch.setattr(tasks, "baselines", {})
     monkeypatch.setattr(tasks, "skipped_scenes", set())
 
@@ -92,6 +94,7 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, scene_store, identities):
     monkeypatch.setattr(tasks, "get_renderer", lambda: renderer)
 
     return SimpleNamespace(
+        availability_mod=availability_mod,
         tasks=tasks,
         availability=availability,
         bots=bots,
@@ -100,6 +103,7 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, scene_store, identities):
         qq_send=qq_send,
         discord_send=discord_send,
         store=scene_store,
+        store_path=tmp_path / "groups.json",
         state=state,
         config=cfg,
         client=steam_client,
@@ -118,7 +122,7 @@ async def test_discord_registered_first_does_not_steal_qq_and_discord_delivers_t
     r.store.bind(r.refs.discord, r.refs.discord_user, "steam-1")
 
     monkeypatch.setattr(
-        r.tasks,
+        r.availability_mod,
         "get_interface",
         lambda bot: _fake_interface(
             [SimpleNamespace(id="1001", type=SceneType.GROUP)]
@@ -164,10 +168,10 @@ async def test_query_failure_and_empty_list_mark_unknown_without_mutating_store(
     r = task_rig
     r.store.bind(r.refs.qq, r.refs.user, "steam-1")
     r.store.bind(r.refs.discord, r.refs.discord_user, "steam-1")
-    before_bytes = r.store._path.read_bytes()
+    before_bytes = r.store_path.read_bytes()
 
     monkeypatch.setattr(
-        r.tasks,
+        r.availability_mod,
         "get_interface",
         lambda bot: (
             _fake_interface([], error=RuntimeError("api down"))
@@ -186,7 +190,7 @@ async def test_query_failure_and_empty_list_mark_unknown_without_mutating_store(
     assert qq_delivery[0] is r.qq
     assert dc_delivery is not None
     assert dc_delivery[0] is r.discord
-    assert r.store._path.read_bytes() == before_bytes
+    assert r.store_path.read_bytes() == before_bytes
 
 
 async def test_discord_disconnect_does_not_clear_qq_baseline(
@@ -199,7 +203,7 @@ async def test_discord_disconnect_does_not_clear_qq_baseline(
     r.store.bind(r.refs.discord, r.refs.discord_user, "steam-1")
 
     monkeypatch.setattr(
-        r.tasks,
+        r.availability_mod,
         "get_interface",
         lambda bot: _fake_interface(
             [SimpleNamespace(id="1001", type=SceneType.GROUP)]
@@ -233,11 +237,11 @@ async def test_action_failed_and_mid_render_disable_cancel_safely(
 
     r = task_rig
     r.store.bind(r.refs.qq, r.refs.user, "steam-1")
-    before_bytes = r.store._path.read_bytes()
+    before_bytes = r.store_path.read_bytes()
     r.qq_send.side_effect = ActionFailed("OneBot V11")
 
     monkeypatch.setattr(
-        r.tasks,
+        r.availability_mod,
         "get_interface",
         lambda _bot: _fake_interface(
             [SimpleNamespace(id="1001", type=SceneType.GROUP)]
@@ -254,7 +258,7 @@ async def test_action_failed_and_mid_render_disable_cancel_safely(
         bot=delivery[0],
         target=delivery[1],
     )
-    assert r.store._path.read_bytes() == before_bytes
+    assert r.store_path.read_bytes() == before_bytes
 
     # 渲染期间群被禁用时取消投递
     r.qq_send.reset_mock()
@@ -274,3 +278,136 @@ async def test_action_failed_and_mid_render_disable_cancel_safely(
         target=delivery[1],
     )
     r.qq_send.assert_not_awaited()
+
+
+async def test_run_cycle_warmup_only_preserves_existing_baseline(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+
+    r = task_rig
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface(
+            [
+                SimpleNamespace(id="1001", type=SceneType.GROUP),
+                SimpleNamespace(id="1002", type=SceneType.GROUP),
+            ]
+        ),
+    )
+    await r.availability.initialize(r.qq)
+
+    r.client.get_player_summaries.return_value = [_summary("steam-1")]
+    await r.tasks.run_cycle(warmup_only=True)
+    assert r.refs.qq in r.tasks.baselines
+    r.qq_send.assert_not_awaited()
+
+    # 新增场景预热时，不重复拉取已有基线场景，也不触发任何播报
+    r.store.bind(r.refs.qq2, r.refs.user2, "steam-2")
+    r.client.get_player_summaries.reset_mock()
+    r.client.get_player_summaries.return_value = [_summary("steam-2", game="Balatro")]
+    await r.tasks.run_cycle(warmup_only=True)
+    r.client.get_player_summaries.assert_awaited_once_with(["steam-2"])
+    assert r.refs.qq2 in r.tasks.baselines
+    r.qq_send.assert_not_awaited()
+
+    # 下一轮正常轮询：已有基线场景对比出变化并播报，刚预热的场景不重播
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Elden Ring"),
+        _summary("steam-2", game="Balatro"),
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_awaited_once()
+    assert r.qq_send.await_args.kwargs["group_id"] == 1001
+
+
+async def test_mark_reachable_and_skipped_recovery_rebuilds_baseline_first(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+    from nonebot_plugin_uniref import SceneKind
+
+    r = task_rig
+    r.store.bind(r.refs.qq2, r.refs.user, "steam-1")
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface(
+            [SimpleNamespace(id="1001", type=SceneType.GROUP)]
+        ),
+    )
+    await r.availability.initialize(r.qq)
+
+    # 快照外的新群首轮被跳过
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game="Hades II")]
+    await r.tasks.run_cycle()
+    assert r.refs.qq2 in r.tasks.skipped_scenes
+    assert r.refs.qq2 not in r.tasks.baselines
+    r.client.get_player_summaries.assert_not_awaited()
+    r.qq_send.assert_not_awaited()
+
+    # 补录可达后，恢复首轮只建基线不播报
+    r.availability.mark_reachable("OneBot V11", SceneKind.GROUP, "1002")
+    delivery = r.availability.resolve_delivery(r.refs.qq2, r.bots.values())
+    assert delivery is not None
+    assert delivery[0] is r.qq
+
+    await r.tasks.run_cycle()
+    assert r.refs.qq2 not in r.tasks.skipped_scenes
+    assert r.refs.qq2 in r.tasks.baselines
+    r.qq_send.assert_not_awaited()
+
+    # 第二轮检测到变化后再正常播报
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game="Balatro")]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_awaited_once()
+    assert r.qq_send.await_args.kwargs["group_id"] == 1002
+
+
+async def test_run_cycle_partial_batch_failure_retains_previous_players(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+
+    r = task_rig
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    r.store.bind(r.refs.qq, r.refs.user2, "steam-2")
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface(
+            [SimpleNamespace(id="1001", type=SceneType.GROUP)]
+        ),
+    )
+    await r.availability.initialize(r.qq)
+
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Elden Ring"),
+        _summary("steam-2", game="Balatro"),
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+
+    # 模拟分批部分失败：本轮仅返回 steam-1，缺失的 steam-2 必须保留且不误报停玩
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Elden Ring")
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+    retained_ids = {
+        player.summary.steam_id for player in r.tasks.baselines[r.refs.qq].players
+    }
+    assert retained_ids == {"steam-1", "steam-2"}
+
+    # steam-1 切换游戏而 steam-2 仍缺失时，仅播报 steam-1 变化，不误报 steam-2 不玩了
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Hollow Knight")
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_awaited_once()
+    sent_text = str(r.qq_send.await_args.kwargs["message"])
+    assert "Hollow Knight" in sent_text
+    assert "steam-2" not in sent_text
+    assert "不玩了" not in sent_text

@@ -165,3 +165,63 @@ async def test_request_error_returns_empty_list(
         assert await client.get_player_summaries(["76561198000000001"]) == []
     finally:
         await client.aclose()
+
+
+@pytest.mark.parametrize("failure_mode", ["5xx", "network"])
+async def test_get_player_summaries_retries_and_rotates_key_on_failure(
+    monkeypatch: pytest.MonkeyPatch, failure_mode: str
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.url.params.get("key", "")
+        calls.append(key)
+        if key == "k1":
+            if failure_mode == "network":
+                raise httpx.ConnectError("offline")
+            return httpx.Response(503)
+        return httpx.Response(200, json={"response": {"players": [_raw_player()]}})
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(
+        api_keys=["k1", "k2"],
+        max_retries=2,
+        backoff_factor=0.01,
+    )
+    try:
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            players = await client.get_player_summaries(["76561198000000001"])
+        assert calls == ["k1", "k1", "k1", "k2"]
+        assert [player.steam_id for player in players] == ["76561198000000001"]
+    finally:
+        await client.aclose()
+
+
+async def test_get_player_profile_unescapes_html_entities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+
+    page_html = (
+        "<html><head>"
+        "<title>Steam 社区 :: Tom &amp; Jerry&#39;s &lt;Crew&gt;</title>"
+        "</head><body>"
+        '<div class="profile_summary">'
+        "<b>Hi</b> &amp; &quot;quoted&quot;<br/>&lt;tag&gt; &#39;ok&#39;"
+        "</div>"
+        "</body></html>"
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=page_html)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"])
+    try:
+        profile = await client.get_player_profile("76561198000000001")
+        assert profile.player_name == "Tom & Jerry's <Crew>"
+        assert profile.description == "Hi & \"quoted\"\n<tag> 'ok'"
+    finally:
+        await client.aclose()

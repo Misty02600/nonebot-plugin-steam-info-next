@@ -18,8 +18,7 @@ from nonebot_plugin_uniref import (
     ref_to_target,
 )
 
-from ..runtime import get_steam_client
-from ..tasks import availability
+from ..runtime import get_availability, get_steam_client
 
 ADMIN_PERMISSION = ADMIN() | OWNER() | SUPERUSER
 
@@ -35,7 +34,7 @@ async def _guard_scene(bot: Bot, refs: RefContext) -> None:
         ref_to_target(scene)
     except (RefUnavailableError, TargetUnavailableError):
         await UniMessage("当前场景无法生成可靠的发送目标").finish()
-    availability.mark_reachable(bot.adapter.get_name(), scene.type, scene.id)
+    get_availability().mark_reachable(bot.adapter.get_name(), scene.type, scene.id)
 
 
 async def _guard_admin(bot: Bot, event: Event) -> None:

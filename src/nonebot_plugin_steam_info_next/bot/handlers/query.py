@@ -66,7 +66,7 @@ Steam Info 命令列表：
 - steamcheck：查看当前群/频道的 Steam 好友状态图
 - steaminfo [@某人 | Steam ID | 好友代码]：查看 Steam 个人主页卡片
 - steamenable / steamdisable：启用或禁用播报（仅管理员）
-- steamupdate <名称> <图片>：更新当前场景的展示名称与头像"""
+- steamupdate <名称> <图片>：更新当前场景的展示名称与头像（仅管理员）"""
 
 
 @help_cmd.handle()

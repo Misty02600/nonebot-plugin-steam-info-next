@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import httpx
 from arclet.alconna import Alconna, AllParam, Args, CommandMeta
+from nonebot.log import logger
 from nonebot_plugin_alconna import Image, Match, Text, UniMessage, on_alconna
-from nonebot_plugin_uniref import RefContext
+from nonebot_plugin_uniref import RefContext, encode_ref
 
 from ..runtime import get_store
 from .depends import AdminGuard, SceneGuard, read_image_bytes
@@ -44,7 +46,7 @@ update_scene_info = on_alconna(
         "steamupdate",
         Args["content?#场景名称与头像图片", AllParam],
         meta=CommandMeta(
-            description="更新当前群/频道状态卡顶部的展示名称与头像",
+            description="更新当前群/频道状态卡顶部的展示名称与头像（仅管理员）",
             usage="steamupdate <名称> <图片>",
             example="steamupdate 开黑群 [图片]",
         ),
@@ -68,7 +70,7 @@ async def disable_handle(refs: RefContext) -> None:
     await UniMessage("已禁用 Steam 播报").finish()
 
 
-@update_scene_info.handle(parameterless=[SceneGuard])
+@update_scene_info.handle(parameterless=[SceneGuard, AdminGuard])
 async def update_scene_info_handle(
     refs: RefContext,
     content: Match[UniMessage],
@@ -80,7 +82,13 @@ async def update_scene_info_handle(
     name_parts: list[str] = []
     for seg in content.result:
         if isinstance(seg, Image) and avatar_bytes is None:
-            avatar_bytes = await read_image_bytes(seg)
+            try:
+                avatar_bytes = await read_image_bytes(seg)
+            except (ValueError, httpx.RequestError) as exc:
+                logger.warning(
+                    f"下载场景 {encode_ref(refs.scene_ref)} 头像图片失败: {exc!r}"
+                )
+                await UniMessage("获取图片失败，请重新发送图片重试").finish()
         elif isinstance(seg, Text) and seg.text.strip():
             name_parts.append(seg.text.strip())
 

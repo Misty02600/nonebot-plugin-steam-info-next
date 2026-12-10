@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from html import unescape
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +57,7 @@ def _extract_profile_description(html: str) -> str:
     text = re.sub(r"<br\s*/?>", "\n", match.group(1))
     text = text.replace("\t", "")
     text = re.sub(r"ː.*?ː", "", text)
-    text = re.sub(r"<.*?>", "", text).strip()
+    text = unescape(re.sub(r"<.*?>", "", text)).strip()
     return text or "No information given."
 
 
@@ -157,32 +158,28 @@ class SteamAPIClient:
                     result.append(parsed)
         return result
 
+    def _cache_path(self, filename: str) -> Path | None:
+        return self._cache_dir / filename if self._cache_dir is not None else None
+
     async def fetch_avatar(self, player: PlayerSummary) -> bytes:
         """获取玩家头像字节，命中本地缓存时直接读取。"""
         if not player.avatar_full:
             return self._default_avatar
-        cache_file = (
-            self._cache_dir / f"avatar_{player.steam_id}_{player.avatar_hash}.img"
-            if self._cache_dir is not None
-            else None
-        )
         return await self._fetch_cached(
             player.avatar_full,
             self._default_avatar,
-            cache_file=cache_file,
+            cache_file=self._cache_path(
+                f"avatar_{player.steam_id}_{player.avatar_hash}.img"
+            ),
         )
 
     async def fetch_avatar_frame(self, steam_id: str) -> bytes | None:
         """获取玩家 Steam 头像框 PNG 字节；无头像框时写入空标记缓存，均受 TTL 约束。"""
-        none_marker = (
-            self._cache_dir / f"avatar_frame_{steam_id}_{_FRAME_NONE_SUFFIX}"
-            if self._cache_dir is not None
-            else None
-        )
+        none_marker = self._cache_path(f"avatar_frame_{steam_id}_{_FRAME_NONE_SUFFIX}")
         if self._cache_dir is not None:
             cached = sorted(
                 [
-                    Path(str(path))
+                    Path(path)
                     async for path in anyio.Path(self._cache_dir).glob(
                         f"avatar_frame_{steam_id}_*.png"
                     )
@@ -221,20 +218,14 @@ class SteamAPIClient:
             return None
 
         frame_key = frame_url.rsplit("/", 1)[-1].split("?", 1)[0]
-        cache_file = (
-            self._cache_dir / f"avatar_frame_{steam_id}_{frame_key}"
-            if self._cache_dir is not None
-            else None
+        return await self._fetch_optional(
+            frame_url,
+            cache_file=self._cache_path(f"avatar_frame_{steam_id}_{frame_key}"),
         )
-        return await self._fetch_optional(frame_url, cache_file=cache_file)
 
     async def fetch_game_icon(self, app_id: str) -> bytes | None:
         """获取 Steam 游戏社区图标字节。"""
-        cache_file = (
-            self._cache_dir / f"game_icon_{app_id}.png"
-            if self._cache_dir is not None
-            else None
-        )
+        cache_file = self._cache_path(f"game_icon_{app_id}.png")
         if cache_file is not None:
             cached = await self._read_fresh_cache(cache_file)
             if cached is not None:
@@ -289,7 +280,7 @@ class SteamAPIClient:
             return fallback
 
         title_match = re.search(r"<title>Steam 社区 :: (.*?)</title>", html)
-        player_name = title_match.group(1) if title_match else "Unknown"
+        player_name = unescape(title_match.group(1)) if title_match else "Unknown"
         description = _extract_profile_description(html)
 
         background: bytes | None = None
@@ -297,25 +288,20 @@ class SteamAPIClient:
         if bg_match:
             bg_url = bg_match.group(1)
             bg_key = bg_url.rsplit("/", 1)[-1].split("_", 1)[0]
-            bg_file = (
-                self._cache_dir / f"background_{steam_id}_{bg_key}.jpg"
-                if self._cache_dir is not None
-                else None
+            background = await self._fetch_optional(
+                bg_url,
+                cache_file=self._cache_path(f"background_{steam_id}_{bg_key}.jpg"),
             )
-            background = await self._fetch_optional(bg_url, cache_file=bg_file)
 
         avatar = self._default_avatar
         av_match = re.search(r'<link rel="image_src" href="(.*?)"', html)
         if av_match:
             av_url = av_match.group(1)
             av_key = av_url.rsplit("/", 1)[-1].split("_", 1)[0]
-            av_file = (
-                self._cache_dir / f"profile_avatar_{steam_id}_{av_key}.jpg"
-                if self._cache_dir is not None
-                else None
-            )
             avatar = await self._fetch_cached(
-                av_url, self._default_avatar, cache_file=av_file
+                av_url,
+                self._default_avatar,
+                cache_file=self._cache_path(f"profile_avatar_{steam_id}_{av_key}.jpg"),
             )
 
         play_time_match = re.search(
@@ -353,8 +339,8 @@ class SteamAPIClient:
 
             image_parts = image_url.split("/")
             header_cache = (
-                self._cache_dir / f"header_{image_parts[-2]}.jpg"
-                if self._cache_dir is not None and len(image_parts) >= 2
+                self._cache_path(f"header_{image_parts[-2]}.jpg")
+                if len(image_parts) >= 2
                 else None
             )
             game_image = (
@@ -428,8 +414,8 @@ class SteamAPIClient:
             return AchievementItem(name=name, image=self._default_achievement)
         parts = url.split("/")
         cache_file = (
-            self._cache_dir / f"achievement_{parts[-2]}_{parts[-1]}"
-            if self._cache_dir is not None and len(parts) >= 2
+            self._cache_path(f"achievement_{parts[-2]}_{parts[-1]}")
+            if len(parts) >= 2
             else None
         )
         image = await self._fetch_cached(
@@ -445,65 +431,43 @@ class SteamAPIClient:
         http = self._get_http()
 
         for api_key in self._api_keys:
-            retry_count = 0
-            while retry_count <= self._max_retries:
+            for attempt in range(self._max_retries + 1):
                 try:
                     response = await http.get(
                         STEAM_SUMMARIES_URL,
                         params={"key": api_key, "steamids": steamids_str},
                     )
                 except httpx.RequestError as exc:
-                    retry_count += 1
-                    if retry_count > self._max_retries:
-                        logger.warning(
-                            f"Steam API 网络请求达到最大重试次数，切换下一个 Key: {type(exc).__name__}"
+                    reason = f"网络异常（{type(exc).__name__}）"
+                    wait_time = self._backoff_factor ** (attempt + 1)
+                else:
+                    if response.status_code == 200:
+                        data = response.json()
+                        return data if isinstance(data, dict) else None
+                    if response.status_code == 429:
+                        reason = "限流（429）"
+                        wait_time = _parse_retry_after(response)
+                    elif response.status_code >= 500:
+                        reason = f"服务端错误（{response.status_code}）"
+                        wait_time = self._backoff_factor ** (attempt + 1)
+                    else:
+                        detail = (
+                            "Key 鉴权失败（403）"
+                            if response.status_code == 403
+                            else f"返回异常状态码 {response.status_code}"
                         )
+                        logger.warning(f"Steam API {detail}，切换下一个 Key")
                         break
-                    wait_time = self._backoff_factor**retry_count
+
+                if attempt >= self._max_retries:
                     logger.warning(
-                        f"Steam API 网络异常（{type(exc).__name__}），等待 {wait_time:.1f} 秒后重试"
+                        f"Steam API {reason}达到最大重试次数，切换下一个 Key"
                     )
-                    await asyncio.sleep(wait_time)
-                    continue
-
-                if response.status_code == 200:
-                    data = response.json()
-                    return data if isinstance(data, dict) else None
-
-                if response.status_code == 429:
-                    retry_count += 1
-                    if retry_count > self._max_retries:
-                        logger.warning("Steam API 限流达到最大重试次数，切换下一个 Key")
-                        break
-                    retry_after = _parse_retry_after(response)
-                    logger.warning(
-                        f"Steam API 限流（429），等待 {retry_after:.1f} 秒后重试（{retry_count}/{self._max_retries}）"
-                    )
-                    await asyncio.sleep(retry_after)
-                    continue
-
-                if response.status_code == 403:
-                    logger.warning("Steam API Key 鉴权失败（403），切换下一个 Key")
                     break
-
-                if response.status_code >= 500:
-                    retry_count += 1
-                    if retry_count > self._max_retries:
-                        logger.warning(
-                            f"Steam API 服务端错误（{response.status_code}）达到最大重试次数，切换下一个 Key"
-                        )
-                        break
-                    wait_time = self._backoff_factor**retry_count
-                    logger.warning(
-                        f"Steam API 服务端错误（{response.status_code}），等待 {wait_time:.1f} 秒后重试"
-                    )
-                    await asyncio.sleep(wait_time)
-                    continue
-
                 logger.warning(
-                    f"Steam API 返回异常状态码 {response.status_code}，切换下一个 Key"
+                    f"Steam API {reason}，等待 {wait_time:.1f} 秒后重试（{attempt + 1}/{self._max_retries}）"
                 )
-                break
+                await asyncio.sleep(wait_time)
 
         return None
 

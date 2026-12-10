@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock
 
+import httpx
 import nonebot
 import pytest
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message, MessageSegment
@@ -15,9 +16,9 @@ def _isolate_handler_test(monkeypatch: pytest.MonkeyPatch) -> None:
     """跳过连接期群列表查询，并清空 Uninfo 会话缓存保证用例顺序无关。"""
     from nonebot_plugin_uninfo.adapters.onebot11.main import fetcher
 
-    from nonebot_plugin_steam_info_next.bot import tasks
+    from nonebot_plugin_steam_info_next.bot import runtime
 
-    monkeypatch.setitem(tasks.availability.snapshots, "OneBot V11", {})
+    monkeypatch.setitem(runtime.get_availability().snapshots, "OneBot V11", {})
     fetcher.session_cache.clear()
 
 
@@ -37,9 +38,17 @@ def _expect_group_session(ctx, group_id: int, user_id: int) -> None:
 async def test_bind_nickname_and_unbind_commands(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store
 ) -> None:
+    from nonebot_plugin_uniref import SceneKind
+
+    from nonebot_plugin_steam_info_next.bot import runtime
     from nonebot_plugin_steam_info_next.bot.handlers import bind as bind_mod
 
     monkeypatch.setattr(bind_mod, "get_store", lambda: scene_store)
+    monkeypatch.setitem(
+        runtime.get_availability().snapshots,
+        "OneBot V11",
+        {SceneKind.GROUP: {"9999"}},
+    )
 
     async with app.test_matcher(bind_mod.bind) as ctx:
         adapter = nonebot.get_adapter(Adapter)
@@ -65,6 +74,10 @@ async def test_bind_nickname_and_unbind_commands(
             result=None,
         )
         ctx.should_finished(bind_mod.bind)
+
+    known_groups = runtime.get_availability().snapshots["OneBot V11"][SceneKind.GROUP]
+    assert known_groups is not None
+    assert "1001" in known_groups
 
     async with app.test_matcher(bind_mod.set_nickname) as ctx:
         adapter = nonebot.get_adapter(Adapter)
@@ -208,23 +221,40 @@ async def test_update_scene_info_parses_mixed_name_and_image(
         lambda: fake_client,
     )
 
+    update_message = Message(
+        [
+            MessageSegment.text("steamupdate "),
+            MessageSegment.image("https://example.com/group.png"),
+            MessageSegment.text(" 开黑小分队"),
+        ]
+    )
+
     async with app.test_matcher(manage_mod.update_scene_info) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
-        event = fake_group_message_event_v11(
-            message=Message(
-                [
-                    MessageSegment.text("steamupdate "),
-                    MessageSegment.image("https://example.com/group.png"),
-                    MessageSegment.text(" 开黑小分队"),
-                ]
-            ),
+
+        member_event = fake_group_message_event_v11(
+            message=update_message,
             group_id=1001,
             user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
         )
-        ctx.receive_event(bot, event)
+        ctx.receive_event(bot, member_event)
         _expect_group_session(ctx, 1001, 42)
-        ctx.should_call_send(event, Message("更新成功"), result=None)
+        ctx.should_call_send(
+            member_event, Message("仅管理员可以使用该命令"), result=None
+        )
+        ctx.should_finished(manage_mod.update_scene_info)
+
+        admin_event = fake_group_message_event_v11(
+            message=update_message,
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_event)
+        _expect_group_session(ctx, 1001, 99)
+        ctx.should_call_send(admin_event, Message("更新成功"), result=None)
         ctx.should_finished(manage_mod.update_scene_info)
 
     assert scene_store.get_info(identities.qq) == (
@@ -232,3 +262,46 @@ async def test_update_scene_info_parses_mixed_name_and_image(
         "开黑小分队",
     )
     fake_client.download_bytes.assert_awaited_once_with("https://example.com/group.png")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("无法获取图片数据，状态码 404"),
+        httpx.ConnectError("connection failed"),
+    ],
+)
+async def test_update_scene_info_handles_image_download_failure(
+    app: App, monkeypatch: pytest.MonkeyPatch, scene_store, error: Exception
+) -> None:
+    from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
+
+    monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
+    fake_client = AsyncMock()
+    fake_client.download_bytes = AsyncMock(side_effect=error)
+    monkeypatch.setattr(
+        "nonebot_plugin_steam_info_next.bot.handlers.depends.get_steam_client",
+        lambda: fake_client,
+    )
+
+    async with app.test_matcher(manage_mod.update_scene_info) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        admin_event = fake_group_message_event_v11(
+            message=Message(
+                [
+                    MessageSegment.text("steamupdate "),
+                    MessageSegment.image("https://example.com/expired.png"),
+                    MessageSegment.text(" 开黑小分队"),
+                ]
+            ),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_event)
+        _expect_group_session(ctx, 1001, 99)
+        ctx.should_call_send(
+            admin_event, Message("获取图片失败，请重新发送图片重试"), result=None
+        )
+        ctx.should_finished(manage_mod.update_scene_info)

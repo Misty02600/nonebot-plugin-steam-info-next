@@ -38,6 +38,9 @@ def test_steam_id_and_friend_code_conversion() -> None:
     assert parse_steam_id(" 76561198000000001 ") == "76561198000000001"
     assert parse_steam_id("0") is None
     assert parse_steam_id("not-a-number") is None
+    assert parse_steam_id("²") is None
+    assert parse_steam_id("７６５６１１９８００００００００１") is None
+    assert parse_steam_id("１２３４５") is None
     assert to_friend_code(str(12345 + STEAM_ID_OFFSET)) == "12345"
 
 
