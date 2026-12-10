@@ -1,0 +1,195 @@
+"""Steam 状态快照比对、播报文案拼装与跨入口卡片数据组装。"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
+
+from .models import (
+    FriendStatusItem,
+    PlayChange,
+    PlayerSummary,
+    StartGamingItem,
+    TrackedPlayer,
+)
+from .utils import format_duration, resolve_player_status
+
+if TYPE_CHECKING:
+    from .infra.steam_client import SteamAPIClient
+
+
+class SteamInfoState:
+    """玩家游玩状态快照（纯内存，按 Steam ID 索引）。"""
+
+    def __init__(self) -> None:
+        self._players: dict[str, TrackedPlayer] = {}
+
+    @property
+    def players(self) -> dict[str, TrackedPlayer]:
+        """当前所有在跟踪玩家的只读视图。"""
+        return self._players
+
+    def update(
+        self,
+        players: Sequence[PlayerSummary],
+        *,
+        active_ids: set[str] | None = None,
+        now: int | None = None,
+    ) -> None:
+        """写入最新玩家状态并维护各自的游戏开始时间。
+
+        当传入 ``active_ids`` 时，不在本次返回结果中但仍在跟踪名单里的玩家会保留原快照，
+        避免分批接口部分失败时误判离线或丢失开始时间。
+        """
+        if not players:
+            return
+
+        timestamp = int(time.time()) if now is None else now
+        next_players: dict[str, TrackedPlayer] = {}
+
+        if active_ids is not None:
+            for steam_id, tracked in self._players.items():
+                if steam_id in active_ids:
+                    next_players[steam_id] = tracked
+
+        for summary in players:
+            old = self._players.get(summary.steam_id)
+            new_game = summary.game_name
+
+            if new_game is None:
+                start_time = None
+            elif old is None or old.summary.game_name != new_game:
+                start_time = timestamp
+            else:
+                start_time = old.game_start_time
+
+            next_players[summary.steam_id] = TrackedPlayer(
+                summary=summary,
+                game_start_time=start_time,
+            )
+
+        self._players = next_players
+
+    def get_players(self, steam_ids: Sequence[str]) -> list[TrackedPlayer]:
+        """按指定 Steam ID 列表返回当前已缓存的玩家快照。"""
+        return [
+            self._players[steam_id]
+            for steam_id in steam_ids
+            if steam_id in self._players
+        ]
+
+    @staticmethod
+    def compare(
+        old_players: Sequence[TrackedPlayer],
+        new_players: Sequence[TrackedPlayer],
+    ) -> list[PlayChange]:
+        """比对新旧玩家快照，返回开始、停止或切换游戏的变更列表。"""
+        old_by_id = {item.summary.steam_id: item for item in old_players}
+        changes: list[PlayChange] = []
+
+        for current in new_players:
+            previous = old_by_id.get(current.summary.steam_id)
+            if previous is None:
+                continue
+            new_game = current.summary.game_name
+            old_game = previous.summary.game_name
+            if new_game == old_game:
+                continue
+            if new_game is not None and old_game is not None:
+                kind = "change"
+            elif old_game is not None:
+                kind = "stop"
+            else:
+                kind = "start"
+            changes.append(PlayChange(kind=kind, current=current, previous=previous))
+        return changes
+
+
+def format_play_changes(
+    changes: Sequence[PlayChange], *, now: float | None = None
+) -> str:
+    """将游玩状态变化条目格式化为多行中文播报文本。"""
+    current_ts = time.time() if now is None else now
+    lines: list[str] = []
+    for change in changes:
+        player = change.current.summary
+        old_player = change.previous.summary
+        if change.kind == "start":
+            lines.append(f"{player.persona_name} 开始玩 {player.game_name or ''} 了")
+            continue
+
+        duration = format_duration(current_ts - (change.previous.game_start_time or 0))
+        if change.kind == "change":
+            lines.append(
+                f"{player.persona_name} 玩了 {duration} "
+                f"{old_player.game_name or ''} 后，开始玩 {player.game_name or ''} 了"
+            )
+        else:
+            lines.append(
+                f"{player.persona_name} 玩了 {duration} {old_player.game_name or ''} 后不玩了"
+            )
+    return "\n".join(lines)
+
+
+async def build_friend_status_items(
+    players: Sequence[PlayerSummary],
+    client: SteamAPIClient,
+    nicknames: Mapping[str, str | None],
+) -> list[FriendStatusItem]:
+    """并发拉取玩家头像、头像框与游戏图标，组装好友状态卡片行数据。"""
+
+    async def _build_one(player: PlayerSummary) -> FriendStatusItem:
+        avatar_task = client.fetch_avatar(player)
+        frame_task = client.fetch_avatar_frame(player.steam_id)
+        if player.game_id is not None:
+            avatar, avatar_frame, game_icon = await asyncio.gather(
+                avatar_task,
+                frame_task,
+                client.fetch_game_icon(player.game_id),
+            )
+        else:
+            avatar, avatar_frame = await asyncio.gather(avatar_task, frame_task)
+            game_icon = None
+
+        raw_nickname = nicknames.get(player.steam_id)
+        cleaned_nickname = raw_nickname.strip() if raw_nickname else None
+        return FriendStatusItem(
+            steam_id=player.steam_id,
+            avatar=avatar,
+            name=player.persona_name,
+            status=resolve_player_status(
+                player.persona_state, player.game_name, player.last_logoff
+            ),
+            personastate=player.persona_state,
+            nickname=cleaned_nickname or None,
+            avatar_frame=avatar_frame,
+            game_icon=game_icon,
+            game_name=player.game_name,
+        )
+
+    return list(await asyncio.gather(*(_build_one(player) for player in players)))
+
+
+async def build_start_gaming_items(
+    changes: Sequence[PlayChange],
+    client: SteamAPIClient,
+    nicknames: Mapping[str, str | None],
+) -> list[StartGamingItem]:
+    """并发拉取开玩玩家头像，组装开始游戏通知卡片条目。"""
+    started = [change for change in changes if change.kind == "start"]
+    if not started:
+        return []
+
+    async def _build_one(change: PlayChange) -> StartGamingItem:
+        player = change.current.summary
+        avatar = await client.fetch_avatar(player)
+        return StartGamingItem(
+            avatar=avatar,
+            friend_name=player.persona_name,
+            game_name=player.game_name or "",
+            nickname=nicknames.get(player.steam_id),
+        )
+
+    return list(await asyncio.gather(*(_build_one(change) for change in started)))

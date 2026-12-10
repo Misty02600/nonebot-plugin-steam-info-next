@@ -1,0 +1,120 @@
+"""插件持久化模型、Steam 领域数据与渲染数据结构。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+import msgspec
+
+
+class BindRecord(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True):
+    """单个场景内一条用户与 Steam ID 的绑定记录。"""
+
+    user_ref: str
+    steam_id: str
+    nickname: str | None = None
+
+
+class SceneConfig(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True):
+    """单个群或文字频道的配置。"""
+
+    name: str = ""
+    disabled: bool = False
+    binds: list[BindRecord] = msgspec.field(default_factory=list)
+
+
+class SceneDataStore(msgspec.Struct, forbid_unknown_fields=True):
+    """以规范 SceneRef 编码为键的配置根对象；旧版数据需离线转换。"""
+
+    version: int = 2
+    scenes: dict[str, SceneConfig] = msgspec.field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class PlayerSummary:
+    """Steam Web API 返回的玩家摘要精简视图。"""
+
+    steam_id: str
+    persona_name: str
+    avatar_full: str
+    avatar_hash: str
+    persona_state: int
+    last_logoff: int | None = None
+    game_name: str | None = None
+    game_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TrackedPlayer:
+    """带游戏开始时间戳的玩家状态快照。"""
+
+    summary: PlayerSummary
+    game_start_time: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PlayChange:
+    """单名玩家在两轮轮询之间的游玩状态变化。"""
+
+    kind: Literal["start", "stop", "change"]
+    current: TrackedPlayer
+    previous: TrackedPlayer
+
+
+@dataclass(slots=True)
+class AchievementItem:
+    """个人主页近期游戏中的单条成就展示数据。"""
+
+    name: str
+    image: bytes
+
+
+@dataclass(slots=True)
+class RecentGame:
+    """个人主页中的单条近期游玩记录。"""
+
+    game_name: str
+    game_image: bytes
+    play_time: str
+    last_played: str
+    achievements: list[AchievementItem] = field(default_factory=list)
+    completed_achievements: int | None = None
+    total_achievements: int | None = None
+
+
+@dataclass(slots=True)
+class PlayerProfile:
+    """Steam 个人主页抓取与渲染数据结构。"""
+
+    player_name: str
+    description: str
+    avatar: bytes
+    background: bytes | None = None
+    recent_2_week_play_time: str | None = None
+    games: list[RecentGame] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class FriendStatusItem:
+    """好友状态列表卡片中的单行渲染数据。"""
+
+    steam_id: str
+    avatar: bytes
+    name: str
+    status: str
+    personastate: int
+    nickname: str | None = None
+    avatar_frame: bytes | None = None
+    game_icon: bytes | None = None
+    game_name: str | None = None
+
+
+@dataclass(slots=True)
+class StartGamingItem:
+    """开始游戏通知卡片中的单条玩家数据。"""
+
+    avatar: bytes
+    friend_name: str
+    game_name: str
+    nickname: str | None = None

@@ -1,0 +1,65 @@
+<div class="profile-card">
+  <div class="profile-hero">
+    {% if background_src %}
+    <img class="profile-hero-bg" src="{{ background_src }}" alt="" />
+    {% endif %}
+    <img class="profile-avatar" src="{{ avatar_src }}" alt="" />
+    <div class="profile-identity">
+      <div class="profile-name-bar">
+        <div class="profile-name">{{ player_name }}</div>
+        <div class="profile-code">好友代码 {{ friend_code }}</div>
+      </div>
+      <div class="profile-desc">{{ description }}</div>
+    </div>
+  </div>
+
+  <div class="profile-body">
+    <div class="profile-section-head">
+      <div class="profile-section-title">最新动态</div>
+      {% if recent_2_week_play_time %}
+      <div class="profile-recent-total">{{ recent_2_week_play_time }}</div>
+      {% endif %}
+    </div>
+
+    {% if games %}
+      {% for game in games %}
+      <div class="game-item">
+        <div class="game-item-top">
+          <img class="game-capsule" src="{{ game.header_src }}" alt="" />
+          <div class="game-meta">
+            <div class="game-title">{{ game.name }}</div>
+            <div class="game-stats">
+              {% if game.play_time %}
+              <div>总时长：{{ game.play_time }} 小时</div>
+              {% endif %}
+              <div>{{ game.last_played }}</div>
+            </div>
+          </div>
+        </div>
+
+        {% if game.has_achievements %}
+        <div class="achievement-bar">
+          <div class="achievement-progress-wrap">
+            <div class="achievement-progress-text">
+              成就进度：{{ game.completed }} / {{ game.total }}（{{ game.percent }}%）
+            </div>
+            <div class="achievement-track">
+              <div class="achievement-fill" style="width: {{ game.percent }}%;"></div>
+            </div>
+          </div>
+          {% if game.achievement_srcs %}
+          <div class="achievement-icons">
+            {% for src in game.achievement_srcs %}
+            <img class="achievement-icon" src="{{ src }}" alt="" />
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    {% else %}
+      <div class="empty-hint">近期暂无公开游戏动态</div>
+    {% endif %}
+  </div>
+</div>

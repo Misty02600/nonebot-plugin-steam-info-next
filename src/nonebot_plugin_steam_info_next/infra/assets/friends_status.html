@@ -1,0 +1,62 @@
+<div class="friends-card">
+  <div class="parent-header">
+    <img class="parent-header-bg" src="asset://parent_status.png" alt="" />
+    <div class="parent-header-content">
+      <img class="parent-avatar" src="{{ parent_avatar_src }}" alt="" />
+      <div class="parent-meta">
+        <div class="parent-name">{{ parent_name }}</div>
+        <div class="parent-online">在线</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="friends-search">
+    <div class="friends-search-title">好友</div>
+    <img class="friends-search-action" src="asset://friends_search.png" alt="" />
+  </div>
+
+  {% if sections %}
+    {% for section in sections %}
+    <div class="section{% if loop.last %} section-last{% endif %}">
+      <div class="section-header">
+        <div class="section-title">{{ section.title }}</div>
+        <div class="section-count">({{ section.rows | length }})</div>
+      </div>
+      {% for row in section.rows %}
+      <div class="friend-row{% if row.gaming_layout %} friend-row-gaming{% endif %}">
+        {% if row.gaming_layout %}
+          {% if row.game_icon_src %}
+          <img class="game-icon" src="{{ row.game_icon_src }}" alt="" />
+          {% else %}
+          <div class="game-icon-placeholder"></div>
+          {% endif %}
+        {% endif %}
+
+        <div class="avatar-slot">
+          <img class="avatar-img" src="{{ row.avatar_src }}" alt="" />
+          {% if row.avatar_frame_src %}
+          <img class="avatar-frame" src="{{ row.avatar_frame_src }}" alt="" />
+          {% endif %}
+        </div>
+
+        {% if row.bar_class %}
+        <div class="accent-bar {{ row.bar_class }}"></div>
+        {% endif %}
+
+        <div class="friend-text">
+          <div class="friend-name-row">
+            <div class="friend-name {{ row.name_class }}">{{ row.display_name }}</div>
+            {% if row.badge_src %}
+            <img class="badge-icon" src="{{ row.badge_src }}" alt="" />
+            {% endif %}
+          </div>
+          <div class="friend-detail {{ row.detail_class }}">{{ row.detail_text }}</div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+  {% else %}
+    <div class="empty-hint">暂无绑定的 Steam 好友</div>
+  {% endif %}
+</div>

@@ -1,116 +1,49 @@
-<div align="center">
+# nonebot-plugin-steam-info-next
 
-## ✨ nonebot-plugin-steam-info-next ✨
-[![LICENSE](https://img.shields.io/github/license/Misty02600/nonebot-plugin-steam-info-next.svg)](./LICENSE)
-[![python](https://img.shields.io/badge/python-3.11+-blue.svg?logo=python&logoColor=white)](https://www.python.org)
-![Adapters](https://img.shields.io/badge/Adapters-OneBot%20v11-blue)
-<br/>
+跨平台 Steam 好友状态播报与资料卡片 NoneBot2 插件，基于 `nonebot-plugin-uniref` 实现多平台场景隔离，并使用 `takumi-py` 原生渲染静态 HTML/CSS 卡片（无需浏览器进程或 Pillow）。
 
-[![uv](https://img.shields.io/badge/package%20manager-uv-black?logo=uv)](https://github.com/astral-sh/uv)
-[![ruff](https://img.shields.io/badge/code%20style-ruff-black?logo=ruff)](https://github.com/astral-sh/ruff)
+## 特性
 
-</div>
+- **多平台共存（每平台单 Bot）**：基于 `SceneRef` / `UserRef` 区分不同平台的群聊与文字频道，按平台独立判断可达性与播报基线，绝不因某个 Bot 断线或查询失败而改写持久化配置。
+- **原生轻量出图**：通过 `takumi-py` + Jinja2/CSS 渲染群好友状态总览、开玩通知卡片（支持多人自动堆叠）和个人主页卡片。
+- **稳健轮询**：支持多 Steam Web API Key 轮换、429 `Retry-After` 限流退避、分批拉取与磁盘图片 TTL 缓存。
 
-本项目的 Just recipes 需要 Just 1.56 或更高版本；Windows 下还需要 PowerShell 7.4+，并通过 `pwsh` 命令调用。直接运行对应的 `uv`、`gh` 等命令不受 PowerShell 要求影响。
+## 配置
 
-## 🛠️ 开发与模板更新
+在 `.env` / `.env.*` 中配置：
 
-- `just sync`：同步全部开发依赖组和所有可共同安装的 extras。
-- `just lint`：只检查 Ruff lint 和格式，不修改文件；`just format` 才会应用修复和格式化。
-- `just test`、`just check`：运行 pytest 和 BasedPyright。
-- `just update-hooks`：更新 prek hook revisions，并保留七天 cooldown。
-- `just update-template`：只在干净工作树中运行 Copier 更新，并自动进入完整收尾验证。
-- `just finish-template-update`：解决 Copier 冲突或接管 Renovate PR 后，检查暂存区与工作树的差异和残留 `.rej` 文件，同步依赖，再运行 Ruff、BasedPyright 和 pytest。
+```dotenv
+STEAM_API_KEY=["你的 Steam Web API Key"]
+# 可选配置
+# STEAM_PROXY=http://127.0.0.1:7890
+# STEAM_REQUEST_INTERVAL=300
+# STEAM_BROADCAST_SEND_DELAY=2.0
+# STEAM_BROADCAST_TYPE=part        # all / part / none
+# STEAM_DISABLE_BROADCAST_ON_STARTUP=false
+# STEAM_FONT_REGULAR_PATH=fonts/MiSans-Regular.ttf
+# STEAM_FONT_LIGHT_PATH=fonts/MiSans-Light.ttf
+# STEAM_FONT_BOLD_PATH=fonts/MiSans-Bold.ttf
+```
 
-README、初始插件源码、`tests/fake.py` 和 `tests/test_handlers.py` 交给插件维护者修改，更新时会跳过这些路径。
+## 指令
 
-Hosted Renovate 仍是常规模板升级入口。手工命令用于本地复现、冲突处理和恢复，不要编辑 `.copier-answers.yml` 或手工指定模板版本。
+| 指令 | 别名 | 说明 | 权限 |
+| --- | --- | --- | --- |
+| `steambind <ID/好友代码>` | `绑定steam` | 绑定当前群/频道的 Steam 账号 | 成员 |
+| `steamunbind` | `解绑steam` | 解绑当前群/频道的 Steam 账号 | 成员 |
+| `steamnickname <昵称>` | `steam昵称` | 设置当前场景内的显示昵称 | 成员 |
+| `steamcheck` | `查看steam` / `查steam` | 渲染当前场景好友状态总览图 | 成员 |
+| `steaminfo [@某人/ID]` | `steam信息` | 渲染 Steam 个人主页卡片 | 成员 |
+| `steamenable` | `启用steam` | 启用当前场景 Steam 播报 | 管理员 |
+| `steamdisable` | `禁用steam` | 禁用当前场景 Steam 播报 | 管理员 |
+| `steamupdate <名称> <图片>` | `更新群信息` | 更新当前场景的展示名称与头像 | 成员 |
+| `steamhelp` | `steam帮助` | 查看帮助说明 | 成员 |
 
-## 🚀 发布
+## 开发与校验
 
-待发布的源码通过 CI 后，在 `main` 分支运行 `just bump`。Commitizen 会创建版本提交和 annotated tag，Just 会将当前提交及其可达的 annotated tags 整体原子推送到 `origin`，由版本 tag 触发远端 release workflow。
-
-## 📖 介绍
-
-TODO：按插件已经实现的功能填写用途、适用场景和限制。
-
-## 💿 安装
-
-<details open>
-<summary>使用 nb-cli 安装</summary>
-在 nonebot2 项目的根目录下打开命令行, 输入以下指令即可安装
-
-    nb plugin install nonebot-plugin-steam-info-next --upgrade
-使用 **pypi** 源安装
-
-    nb plugin install nonebot-plugin-steam-info-next --upgrade -i "https://pypi.org/simple"
-使用**清华源**安装
-
-    nb plugin install nonebot-plugin-steam-info-next --upgrade -i "https://pypi.tuna.tsinghua.edu.cn/simple"
-
-
-</details>
-
-<details>
-<summary>使用包管理器安装</summary>
-在 nonebot2 项目的插件目录下, 打开命令行, 根据你使用的包管理器, 输入相应的安装命令
-
-<details open>
-<summary>uv</summary>
-
-    uv add nonebot-plugin-steam-info-next
-安装仓库 main 分支
-
-    uv add git+https://github.com/Misty02600/nonebot-plugin-steam-info-next@main
-</details>
-
-<details>
-<summary>pdm</summary>
-
-    pdm add nonebot-plugin-steam-info-next
-安装仓库 main 分支
-
-    pdm add git+https://github.com/Misty02600/nonebot-plugin-steam-info-next@main
-</details>
-<details>
-<summary>poetry</summary>
-
-    poetry add nonebot-plugin-steam-info-next
-安装仓库 main 分支
-
-    poetry add git+https://github.com/Misty02600/nonebot-plugin-steam-info-next@main
-</details>
-
-打开 nonebot2 项目根目录下的 `pyproject.toml` 文件, 在 `[tool.nonebot]` 部分追加写入
-
-    plugins = ["nonebot_plugin_steam_info_next"]
-
-</details>
-
-<details>
-<summary>使用 nbr 安装(使用 uv 管理依赖可用)</summary>
-
-[nbr](https://github.com/fllesser/nbr) 是一个基于 uv 的 nb-cli，可以方便地管理 nonebot2
-
-    nbr plugin install nonebot-plugin-steam-info-next
-使用 **pypi** 源安装
-
-    nbr plugin install nonebot-plugin-steam-info-next -i "https://pypi.org/simple"
-使用**清华源**安装
-
-    nbr plugin install nonebot-plugin-steam-info-next -i "https://pypi.tuna.tsinghua.edu.cn/simple"
-
-</details>
-
-
-## ⚙️ 配置
-
-TODO：按插件实际读取的配置模型列出配置项、是否必填、默认值和作用；没有配置项时删除本节。只有代码实际依赖相应组件时，才说明 localstore 等存储方案。
-
-## 🎉 使用
-
-TODO：按插件实际注册的命令、事件或公开接口说明用法和权限边界；没有命令接口时改为对应的使用方式。
-
-### 🎨 效果图
-
-TODO：按实际效果补充截图；不需要时删除本节。
+```bash
+just sync
+just lint
+just check
+just test
+```
