@@ -64,11 +64,6 @@ steam_cmd = on_alconna(
         ),
         Subcommand("enable", help_text="启用当前群或频道的 Steam 播报（仅管理员）"),
         Subcommand("disable", help_text="禁用当前群或频道的 Steam 播报（仅管理员）"),
-        Subcommand(
-            "update",
-            Args["content#状态卡顶部的展示名称与头像图片", AllParam],
-            help_text="更新状态卡顶部的场景名称与头像（仅管理员）",
-        ),
         meta=CommandMeta(
             description="跨平台 Steam 好友状态播报与资料卡片",
             usage="steam <子命令>",
@@ -94,4 +89,3 @@ steam_ignore_add_cmd = steam_cmd.dispatch("ignore.add", block=True)
 steam_ignore_del_cmd = steam_cmd.dispatch("ignore.del", block=True)
 steam_enable_cmd = steam_cmd.dispatch("enable", block=True)
 steam_disable_cmd = steam_cmd.dispatch("disable", block=True)
-steam_update_cmd = steam_cmd.dispatch("update", block=True)

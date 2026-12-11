@@ -41,7 +41,6 @@ STEAM_API_KEY=["你的 Steam Web API Key"]
 | `steam ignore [(add\|del) <游戏名\|AppID>]` | 查看或管理忽略播报的游戏列表 | 成员 / 管理员 |
 | `steam enable` | 启用当前场景 Steam 播报 | 管理员 |
 | `steam disable` | 禁用当前场景 Steam 播报 | 管理员 |
-| `steam update <名称> <图片>` | 更新状态卡顶部的场景名称与头像 | 管理员 |
 
 ## 开发与校验
 

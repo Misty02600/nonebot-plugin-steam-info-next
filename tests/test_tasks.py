@@ -55,7 +55,15 @@ def _fake_interface(scenes: list[SimpleNamespace], *, error: Exception | None = 
             scene for scene in scenes if scene_type is None or scene.type == scene_type
         ]
 
-    return SimpleNamespace(get_scenes=get_scenes)
+    async def get_scene(scene_type, scene_id):
+        if error is not None:
+            raise error
+        for scene in scenes:
+            if scene.type == scene_type and scene.id == scene_id:
+                return scene
+        return None
+
+    return SimpleNamespace(get_scenes=get_scenes, get_scene=get_scene)
 
 
 @pytest.fixture
@@ -95,6 +103,7 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
         fetch_avatar_frame=AsyncMock(return_value=None),
         fetch_game_icon=AsyncMock(return_value=None),
         fetch_game_background=AsyncMock(return_value=b"bg"),
+        fetch_scene_avatar=AsyncMock(return_value=b"scene-avatar"),
     )
     renderer = SimpleNamespace(
         render_friends_status=AsyncMock(return_value=b"\x89PNGfake"),
@@ -672,3 +681,92 @@ async def test_part_broadcast_renders_stacked_three_state_card(
     fallback_msg = r.qq_send.await_args.kwargs["message"]
     assert "Hades II" in str(fallback_msg)
     assert not any(seg.type == "image" for seg in fallback_msg)
+
+
+async def test_all_broadcast_resolves_scene_display_with_parent_and_error_fallback(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+    from nonebot_plugin_uniref import encode_ref
+
+    r = task_rig
+    r.config.steam_broadcast_type = "all"
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    r.store.bind(r.refs.discord, r.refs.discord_user, "steam-1")
+
+    qq_scene = SimpleNamespace(
+        id="1001",
+        type=SceneType.GROUP,
+        name="开黑群",
+        avatar="https://p.qlogo.cn/gh/1001/1001/",
+        parent=None,
+    )
+    dc_scene = SimpleNamespace(
+        id="1001",
+        type=SceneType.CHANNEL_TEXT,
+        name="general",
+        avatar=None,
+        parent=SimpleNamespace(
+            id="9001",
+            name="Gaming Guild",
+            avatar="https://cdn.discordapp.com/icons/9001/abc.png",
+        ),
+    )
+
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda bot: _fake_interface([qq_scene] if bot is r.qq else [dc_scene]),
+    )
+    await r.availability.initialize(r.qq)
+    await r.availability.initialize(r.discord)
+
+    qq_delivery = r.availability.resolve_delivery(r.refs.qq, [r.qq])
+    dc_delivery = r.availability.resolve_delivery(r.refs.discord, [r.discord])
+    assert qq_delivery is not None
+    assert dc_delivery is not None
+
+    old = [_tracked("steam-1", game=None)]
+    new = [_tracked("steam-1", game="Hades II", game_id="1145350")]
+
+    assert await r.tasks.broadcast_steam_info(
+        r.refs.qq, old, new, bot=qq_delivery[0], target=qq_delivery[1]
+    )
+    r.client.fetch_scene_avatar.assert_awaited_once_with(
+        encode_ref(r.refs.qq), "https://p.qlogo.cn/gh/1001/1001/"
+    )
+    assert r.renderer.render_friends_status.await_args.args[:2] == (
+        b"scene-avatar",
+        "开黑群",
+    )
+
+    # Discord 文字频道自动回退读取 parent.avatar
+    r.client.fetch_scene_avatar.reset_mock()
+    r.renderer.render_friends_status.reset_mock()
+    assert await r.tasks.broadcast_steam_info(
+        r.refs.discord, old, new, bot=dc_delivery[0], target=dc_delivery[1]
+    )
+    r.client.fetch_scene_avatar.assert_awaited_once_with(
+        encode_ref(r.refs.discord), "https://cdn.discordapp.com/icons/9001/abc.png"
+    )
+    assert r.renderer.render_friends_status.await_args.args[:2] == (
+        b"scene-avatar",
+        "general",
+    )
+
+    # get_scene 查询异常时优雅降级使用 scene.id 和默认头像
+    r.client.fetch_scene_avatar.reset_mock()
+    r.renderer.render_friends_status.reset_mock()
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface([], error=RuntimeError("boom")),
+    )
+    assert await r.tasks.broadcast_steam_info(
+        r.refs.qq, old, new, bot=qq_delivery[0], target=qq_delivery[1]
+    )
+    r.client.fetch_scene_avatar.assert_awaited_once_with(encode_ref(r.refs.qq), None)
+    assert r.renderer.render_friends_status.await_args.args[:2] == (
+        b"scene-avatar",
+        "1001",
+    )

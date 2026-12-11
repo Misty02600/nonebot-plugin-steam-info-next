@@ -47,8 +47,6 @@ def test_scene_store_bind_watch_claim_and_reload(tmp_path: Path, identities) -> 
     )
     assert store.get_all_steam_ids(identities.discord) == ["76561198000000002"]
 
-    avatar_bytes = b"\x89PNG\r\n\x1a\nfake-avatar"
-    store.update_info(identities.qq, avatar_bytes, "测试群")
     store.disable(identities.qq)
     assert store.is_disabled(identities.qq)
     assert store.get_enabled_scenes() == [identities.discord]
@@ -56,7 +54,6 @@ def test_scene_store_bind_watch_claim_and_reload(tmp_path: Path, identities) -> 
     # 重新实例化后从磁盘无损还原（含 user_ref=None 的监听号）
     reloaded = SceneStore(path)
     assert reloaded.is_disabled(identities.qq)
-    assert reloaded.get_info(identities.qq) == (avatar_bytes, "测试群")
     binds = reloaded.get_binds(identities.qq)
     assert len(binds) == 3
     watch = next(r for r in binds if r.steam_id == "76561198000000005")

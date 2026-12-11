@@ -21,6 +21,7 @@ from ..services import (
     filter_ignored_games,
     format_play_changes,
 )
+from .availability import resolve_scene_display
 from .runtime import (
     close_resources,
     get_availability,
@@ -82,10 +83,13 @@ async def broadcast_steam_info(
 
     if cfg.steam_broadcast_type == "all":
         try:
-            friends = await build_friend_status_items(
-                [item.summary for item in new_players], client
+            parent_name, avatar_url = await resolve_scene_display(bot, scene)
+            friends, parent_avatar = await asyncio.gather(
+                build_friend_status_items(
+                    [item.summary for item in new_players], client
+                ),
+                client.fetch_scene_avatar(encode_ref(scene), avatar_url),
             )
-            parent_avatar, parent_name = scene_store.get_info(scene)
             image_bytes = await renderer.render_friends_status(
                 parent_avatar, parent_name, friends
             )

@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from hashlib import sha256
 from html import unescape
 from pathlib import Path
 from typing import Any
@@ -134,13 +135,6 @@ class SteamAPIClient:
             await self._http.aclose()
         self._http = None
 
-    async def download_bytes(self, url: str) -> bytes:
-        """通过共享 HTTP 客户端下载原始字节，非 200 状态码时抛出 ValueError。"""
-        response = await self._get_http().get(url)
-        if response.status_code != 200:
-            raise ValueError(f"无法获取图片数据，状态码 {response.status_code}")
-        return response.content
-
     async def get_player_summaries(
         self, steam_ids: Sequence[str]
     ) -> list[PlayerSummary]:
@@ -213,6 +207,17 @@ class SteamAPIClient:
             cache_file=self._cache_path(
                 f"avatar_{player.steam_id}_{player.avatar_hash}.img"
             ),
+        )
+
+    async def fetch_scene_avatar(self, scene_key: str, avatar_url: str | None) -> bytes:
+        """获取群或频道头像字节，命中本地 TTL 缓存时直接读取，缺失或失败降级为默认头像。"""
+        if not avatar_url:
+            return self._default_avatar
+        digest = sha256(scene_key.encode("utf-8")).hexdigest()[:16]
+        return await self._fetch_cached(
+            avatar_url,
+            self._default_avatar,
+            cache_file=self._cache_path(f"scene_avatar_{digest}.img"),
         )
 
     async def fetch_avatar_frame(self, steam_id: str) -> bytes | None:

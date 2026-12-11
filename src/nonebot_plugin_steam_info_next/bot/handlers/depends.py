@@ -1,14 +1,11 @@
-"""命令处理器专用的前置门卫依赖与图片读取辅助。"""
+"""命令处理器专用的前置门卫依赖。"""
 
 from __future__ import annotations
 
-from io import BytesIO
-
-import anyio
 from nonebot.adapters import Bot, Event
 from nonebot.params import Depends
 from nonebot.permission import SUPERUSER
-from nonebot_plugin_alconna import Image, UniMessage
+from nonebot_plugin_alconna import UniMessage
 from nonebot_plugin_uninfo import ADMIN, OWNER
 from nonebot_plugin_uniref import (
     RefContext,
@@ -18,7 +15,7 @@ from nonebot_plugin_uniref import (
     ref_to_target,
 )
 
-from ..runtime import get_availability, get_steam_client
+from ..runtime import get_availability
 
 ADMIN_PERMISSION = ADMIN() | OWNER() | SUPERUSER
 
@@ -46,16 +43,3 @@ async def _guard_admin(bot: Bot, event: Event) -> None:
 # 放进 parameterless 顺序执行：先校验场景再校验管理员，同时避免并发依赖组包装 FinishedException。
 SceneGuard = Depends(_guard_scene)
 AdminGuard = Depends(_guard_admin)
-
-
-async def read_image_bytes(image: Image) -> bytes:
-    """从 Alconna Image 段读取原始图片字节，远程图片复用共享客户端与代理。"""
-    if image.raw is not None:
-        return (
-            image.raw.getvalue() if isinstance(image.raw, BytesIO) else bytes(image.raw)
-        )
-    if image.path is not None:
-        return await anyio.Path(image.path).read_bytes()
-    if image.url is not None:
-        return await get_steam_client().download_bytes(image.url)
-    raise ValueError("无法获取图片数据")

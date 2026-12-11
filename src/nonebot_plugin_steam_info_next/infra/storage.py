@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
@@ -10,8 +9,6 @@ import msgspec
 from nonebot_plugin_uniref import SceneKind, SceneRef, UserRef, decode_ref, encode_ref
 
 from ..models import BindRecord, SceneConfig, SceneDataStore
-
-DEFAULT_AVATAR_PATH = Path(__file__).parent / "assets" / "icons" / "unknown_avatar.jpg"
 
 BindResult = Literal["bound", "updated", "claimed", "occupied"]
 WatchResult = Literal["added", "exists", "occupied"]
@@ -23,8 +20,6 @@ class SceneStore:
     def __init__(self, path: Path) -> None:
         self._path = path
         self.data = self._load()
-        self._avatars_dir = path.parent / "avatars"
-        self._default_avatar = DEFAULT_AVATAR_PATH.read_bytes()
 
     def _load(self) -> SceneDataStore:
         if not self._path.exists():
@@ -193,31 +188,6 @@ class SceneStore:
             if isinstance(ref, SceneRef):
                 result.append(ref)
         return result
-
-    def _avatar_path(self, scene: SceneRef) -> Path:
-        digest = sha256(encode_ref(scene).encode("utf-8")).hexdigest()
-        return self._avatars_dir / f"{digest}.img"
-
-    def update_info(self, scene: SceneRef, avatar_bytes: bytes, name: str) -> None:
-        """保存场景展示名称与原始头像字节。"""
-        config = self._get_or_create(scene)
-        config.name = name
-        self._avatars_dir.mkdir(parents=True, exist_ok=True)
-        avatar_path = self._avatar_path(scene)
-        temporary = avatar_path.with_suffix(".tmp")
-        temporary.write_bytes(avatar_bytes)
-        temporary.replace(avatar_path)
-        self.save()
-
-    def get_info(self, scene: SceneRef) -> tuple[bytes, str]:
-        """返回场景头像字节与展示名称。"""
-        config = self.data.scenes.get(encode_ref(scene))
-        if config is None or not config.name:
-            return self._default_avatar, scene.id
-        avatar_path = self._avatar_path(scene)
-        if not avatar_path.exists():
-            return self._default_avatar, config.name
-        return avatar_path.read_bytes(), config.name
 
     def disable(self, scene: SceneRef) -> None:
         self._get_or_create(scene).disabled = True

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from nonebot.log import logger
 from nonebot_plugin_alconna import At, Image, Match, UniMessage
+from nonebot_plugin_uninfo import Uninfo
 from nonebot_plugin_uniref import RefContext, encode_ref
 
 from ...services import build_friend_status_items
 from ...utils import parse_steam_id, to_friend_code
+from ..availability import extract_scene_display
 from ..runtime import get_renderer, get_steam_client, get_store
 from .depends import SceneGuard
 from .matcher import steam_check_cmd, steam_help_cmd, steam_info_cmd, steam_list_cmd
@@ -22,8 +26,7 @@ Steam Info 命令列表：
 - steam check：查看当前群或频道的 Steam 好友状态图
 - steam info [<@用户|SteamID|好友代码>]：查看 Steam 个人主页卡片
 - steam ignore [(add|del) <游戏名|AppID>]：查看或管理忽略播报的游戏列表（增删需管理员）
-- steam (enable|disable)：启用或禁用播报（仅管理员）
-- steam update <名称> <图片>：更新状态卡顶部的场景名称与头像（仅管理员）"""
+- steam (enable|disable)：启用或禁用播报（仅管理员）"""
 
 
 @steam_help_cmd.handle()
@@ -54,7 +57,7 @@ async def list_binds_handle(refs: RefContext) -> None:
 
 
 @steam_check_cmd.handle(parameterless=[SceneGuard])
-async def check_handle(refs: RefContext) -> None:
+async def check_handle(refs: RefContext, session: Uninfo) -> None:
     scene = refs.scene_ref
     scene_store = get_store()
     steam_ids = scene_store.get_all_steam_ids(scene)
@@ -69,8 +72,11 @@ async def check_handle(refs: RefContext) -> None:
         logger.warning(f"查询场景 {encode_ref(scene)} 好友状态返回空列表")
         await UniMessage("连接 Steam API 失败，请稍后重试").finish()
 
-    friends = await build_friend_status_items(players, client)
-    parent_avatar, parent_name = scene_store.get_info(scene)
+    parent_name, avatar_url = extract_scene_display(session.scene, scene.id)
+    friends, parent_avatar = await asyncio.gather(
+        build_friend_status_items(players, client),
+        client.fetch_scene_avatar(encode_ref(scene), avatar_url),
+    )
     png_bytes = await get_renderer().render_friends_status(
         parent_avatar, parent_name, friends
     )

@@ -365,3 +365,79 @@ async def test_fetch_game_background_prefers_hero_falls_back_to_header_and_cache
         assert len(requested_urls) == before_invalid
     finally:
         await client.aclose()
+
+
+async def test_fetch_scene_avatar_caches_with_ttl_and_falls_back_to_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        ICONS_DIR,
+        SteamAPIClient,
+    )
+
+    default_avatar = (ICONS_DIR / "unknown_avatar.jpg").read_bytes()
+    calls: list[str] = []
+    payload = b"group-avatar-v1"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if "404" in url:
+            return httpx.Response(404)
+        if "err" in url:
+            raise httpx.ConnectError("offline")
+        return httpx.Response(200, content=payload)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path, cache_ttl=10)
+    try:
+        # 无 URL 时直接返回默认头像，不发请求
+        assert await client.fetch_scene_avatar("qq:group:1001", None) == default_avatar
+        assert calls == []
+
+        # 首次拉取写入 TTL 缓存，第二次命中缓存不再请求
+        first = await client.fetch_scene_avatar(
+            "qq:group:1001", "https://p.qlogo.cn/gh/1001/1001/"
+        )
+        assert first == b"group-avatar-v1"
+        assert len(calls) == 1
+
+        second = await client.fetch_scene_avatar(
+            "qq:group:1001", "https://p.qlogo.cn/gh/1001/1001/"
+        )
+        assert second == b"group-avatar-v1"
+        assert len(calls) == 1
+
+        # 缓存过期后重新拉取并覆盖
+        from hashlib import sha256
+
+        digest = sha256(b"qq:group:1001").hexdigest()[:16]
+        cache_file = tmp_path / f"scene_avatar_{digest}.img"
+        assert cache_file.read_bytes() == b"group-avatar-v1"
+        old_ts = time.time() - 60
+        os.utime(cache_file, (old_ts, old_ts))
+        payload = b"group-avatar-v2"
+        assert (
+            await client.fetch_scene_avatar(
+                "qq:group:1001", "https://p.qlogo.cn/gh/1001/1001/"
+            )
+            == b"group-avatar-v2"
+        )
+        assert cache_file.read_bytes() == b"group-avatar-v2"
+        assert len(calls) == 2
+
+        # 404 与网络异常均降级返回默认头像
+        assert (
+            await client.fetch_scene_avatar(
+                "dc:channel:2001", "https://example.com/404.png"
+            )
+            == default_avatar
+        )
+        assert (
+            await client.fetch_scene_avatar(
+                "dc:channel:2002", "https://example.com/err.png"
+            )
+            == default_avatar
+        )
+    finally:
+        await client.aclose()

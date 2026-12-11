@@ -7,11 +7,12 @@ from collections.abc import Iterable
 from nonebot.adapters import Bot
 from nonebot.log import logger
 from nonebot_plugin_alconna import Target
-from nonebot_plugin_uninfo import SceneType, get_interface
+from nonebot_plugin_uninfo import Scene, SceneType, get_interface
 from nonebot_plugin_uniref import (
     SceneKind,
     SceneRef,
     TargetUnavailableError,
+    encode_ref,
     ref_to_target,
 )
 
@@ -19,6 +20,37 @@ _SUPPORTED_SCENE_TYPES: tuple[tuple[SceneKind, SceneType], ...] = (
     (SceneKind.GROUP, SceneType.GROUP),
     (SceneKind.CHANNEL_TEXT, SceneType.CHANNEL_TEXT),
 )
+_SCENE_TYPE_BY_KIND: dict[SceneKind, SceneType] = dict(_SUPPORTED_SCENE_TYPES)
+
+
+def extract_scene_display(
+    scene: Scene | None, fallback_name: str
+) -> tuple[str, str | None]:
+    """从 Uninfo Scene 提取展示名称与头像 URL；缺失时回退到 fallback_name 与 None。"""
+    if scene is None:
+        return fallback_name, None
+    parent = scene.parent
+    name = (scene.name or "").strip() or (
+        (parent.name or "").strip() if parent is not None else ""
+    )
+    avatar_url = scene.avatar or (parent.avatar if parent is not None else None)
+    return name or fallback_name, avatar_url
+
+
+async def resolve_scene_display(bot: Bot, scene: SceneRef) -> tuple[str, str | None]:
+    """无事件主动播报时经 Uninfo Interface 查询场景展示名称与头像 URL。"""
+    interface = get_interface(bot)
+    scene_type = _SCENE_TYPE_BY_KIND.get(scene.type)
+    if interface is None or scene_type is None:
+        return scene.id, None
+    try:
+        info = await interface.get_scene(scene_type, scene.id)
+    except Exception as exc:
+        logger.debug(
+            f"查询场景 {encode_ref(scene)} 展示信息失败，使用默认回退: {exc!r}"
+        )
+        return scene.id, None
+    return extract_scene_display(info, scene.id)
 
 
 class SceneAvailability:

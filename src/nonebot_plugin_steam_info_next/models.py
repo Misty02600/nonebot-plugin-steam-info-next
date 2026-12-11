@@ -18,7 +18,6 @@ class BindRecord(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True)
 class SceneConfig(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True):
     """单个群或文字频道的配置。"""
 
-    name: str = ""
     disabled: bool = False
     binds: list[BindRecord] = msgspec.field(default_factory=list)
     ignored_games: list[str] = msgspec.field(default_factory=list)

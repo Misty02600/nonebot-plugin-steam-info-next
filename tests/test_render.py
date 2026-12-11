@@ -6,9 +6,9 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
 def _sample_icon_bytes() -> bytes:
-    from nonebot_plugin_steam_info_next.infra.storage import DEFAULT_AVATAR_PATH
+    from nonebot_plugin_steam_info_next.infra.render import ICONS_DIR
 
-    return DEFAULT_AVATAR_PATH.read_bytes()
+    return (ICONS_DIR / "unknown_avatar.jpg").read_bytes()
 
 
 def _sample_header_bytes() -> bytes:

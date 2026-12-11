@@ -3,7 +3,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import httpx
 import nonebot
 import pytest
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message, MessageSegment
@@ -41,7 +40,6 @@ def _all_matchers():
         m.steam_ignore_del_cmd,
         m.steam_enable_cmd,
         m.steam_disable_cmd,
-        m.steam_update_cmd,
     ]
 
 
@@ -490,142 +488,53 @@ async def test_list_check_and_info_commands(
     fake_client.get_player_profile.assert_awaited_once_with("76561197960278073")
 
 
-async def test_update_scene_info_parses_mixed_name_and_image(
+async def test_steam_check_uses_uninfo_scene_name_and_cached_avatar(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
 ) -> None:
-    from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
+    from nonebot_plugin_uniref import encode_ref
+
     from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+    from nonebot_plugin_steam_info_next.bot.handlers import query as query_mod
 
-    monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
+    scene_store.bind(identities.qq, identities.user, "76561197960278073")
     fake_client = AsyncMock()
-    fake_client.download_bytes = AsyncMock(return_value=b"\x89PNG-group-avatar")
-    monkeypatch.setattr(
-        "nonebot_plugin_steam_info_next.bot.handlers.depends.get_steam_client",
-        lambda: fake_client,
+    fake_client.get_player_summaries = AsyncMock(
+        return_value=[_summary("76561197960278073", "Alice")]
     )
+    fake_client.fetch_avatar = AsyncMock(return_value=b"player-avatar")
+    fake_client.fetch_avatar_frame = AsyncMock(return_value=None)
+    fake_client.fetch_scene_avatar = AsyncMock(return_value=b"group-avatar")
+    fake_renderer = AsyncMock()
+    fake_renderer.render_friends_status = AsyncMock(return_value=b"\x89PNGcheck")
 
-    name_then_image = Message(
-        [
-            MessageSegment.text("steam update 开黑群 "),
-            MessageSegment.image("https://example.com/group1.png"),
-        ]
-    )
-    image_then_name = Message(
-        [
-            MessageSegment.text("steam update "),
-            MessageSegment.image("https://example.com/group2.png"),
-            MessageSegment.text(" 开黑小分队"),
-        ]
-    )
+    monkeypatch.setattr(query_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(query_mod, "get_steam_client", lambda: fake_client)
+    monkeypatch.setattr(query_mod, "get_renderer", lambda: fake_renderer)
 
-    async with app.test_matcher([m.steam_cmd, m.steam_update_cmd]) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_check_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
-
-        member_event = fake_group_message_event_v11(
-            message=name_then_image,
-            group_id=1001,
-            user_id=42,
-            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        event = fake_group_message_event_v11(
+            message=Message("steam check"), group_id=1001, user_id=42
         )
-        ctx.receive_event(bot, member_event)
+        ctx.receive_event(bot, event)
         _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(
-            member_event, Message("仅管理员可以使用该命令"), result=None
+            event, Message(MessageSegment.image(b"\x89PNGcheck")), result=None
         )
-        ctx.should_finished(m.steam_update_cmd)
+        ctx.should_finished(m.steam_check_cmd)
 
-        admin_name_first = fake_group_message_event_v11(
-            message=name_then_image,
-            group_id=1001,
-            user_id=99,
-            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
-        )
-        ctx.receive_event(bot, admin_name_first)
-        _expect_group_session(ctx, 1001, 99)
-        ctx.should_call_send(admin_name_first, Message("更新成功"), result=None)
-        ctx.should_finished(m.steam_update_cmd)
-
-    assert scene_store.get_info(identities.qq) == (
-        b"\x89PNG-group-avatar",
-        "开黑群",
+    fake_client.fetch_scene_avatar.assert_awaited_once_with(
+        encode_ref(identities.qq),
+        "https://p.qlogo.cn/gh/1001/1001/",
     )
-
-    async with app.test_matcher([m.steam_cmd, m.steam_update_cmd]) as ctx:
-        adapter = nonebot.get_adapter(Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter)
-
-        admin_image_first = fake_group_message_event_v11(
-            message=image_then_name,
-            group_id=1001,
-            user_id=99,
-            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
-        )
-        ctx.receive_event(bot, admin_image_first)
-        ctx.should_call_send(admin_image_first, Message("更新成功"), result=None)
-        ctx.should_finished(m.steam_update_cmd)
-
-        admin_missing_image = fake_group_message_event_v11(
-            message=Message("steam update 仅名称无图"),
-            group_id=1001,
-            user_id=99,
-            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
-        )
-        ctx.receive_event(bot, admin_missing_image)
-        ctx.should_call_send(
-            admin_missing_image, Message("消息中应包含图片和名称"), result=None
-        )
-        ctx.should_finished(m.steam_update_cmd)
-
-    assert scene_store.get_info(identities.qq) == (
-        b"\x89PNG-group-avatar",
-        "开黑小分队",
+    fake_renderer.render_friends_status.assert_awaited_once()
+    avatar_arg, name_arg, friends_arg = (
+        fake_renderer.render_friends_status.await_args.args
     )
-    assert fake_client.download_bytes.await_count == 2
-
-
-@pytest.mark.parametrize(
-    "error",
-    [
-        ValueError("无法获取图片数据，状态码 404"),
-        httpx.ConnectError("connection failed"),
-    ],
-)
-async def test_update_scene_info_handles_image_download_failure(
-    app: App, monkeypatch: pytest.MonkeyPatch, scene_store, error: Exception
-) -> None:
-    from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
-    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
-
-    monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
-    fake_client = AsyncMock()
-    fake_client.download_bytes = AsyncMock(side_effect=error)
-    monkeypatch.setattr(
-        "nonebot_plugin_steam_info_next.bot.handlers.depends.get_steam_client",
-        lambda: fake_client,
-    )
-
-    async with app.test_matcher([m.steam_cmd, m.steam_update_cmd]) as ctx:
-        adapter = nonebot.get_adapter(Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter)
-        admin_event = fake_group_message_event_v11(
-            message=Message(
-                [
-                    MessageSegment.text("steam update "),
-                    MessageSegment.image("https://example.com/expired.png"),
-                    MessageSegment.text(" 开黑小分队"),
-                ]
-            ),
-            group_id=1001,
-            user_id=99,
-            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
-        )
-        ctx.receive_event(bot, admin_event)
-        _expect_group_session(ctx, 1001, 99)
-        ctx.should_call_send(
-            admin_event, Message("获取图片失败，请重新发送图片重试"), result=None
-        )
-        ctx.should_finished(m.steam_update_cmd)
+    assert avatar_arg == b"group-avatar"
+    assert name_arg == "测试群"
+    assert len(friends_arg) == 1
 
 
 async def test_ignore_games_command_view_add_del_and_permissions(
