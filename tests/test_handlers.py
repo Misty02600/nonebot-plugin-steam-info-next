@@ -545,8 +545,6 @@ async def test_list_check_and_info_commands(
 async def test_steam_check_uses_uninfo_scene_name_and_cached_avatar(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
 ) -> None:
-    from nonebot_plugin_uniref import encode_ref
-
     from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
     from nonebot_plugin_steam_info_next.bot.handlers import query as query_mod
 
@@ -579,7 +577,7 @@ async def test_steam_check_uses_uninfo_scene_name_and_cached_avatar(
         ctx.should_finished(m.steam_check_cmd)
 
     fake_client.fetch_scene_avatar.assert_awaited_once_with(
-        encode_ref(identities.qq),
+        identities.qq.encode(),
         "https://p.qlogo.cn/gh/1001/1001/",
     )
     fake_renderer.render_friends_status.assert_awaited_once()

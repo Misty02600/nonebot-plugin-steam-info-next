@@ -8,7 +8,7 @@ from nonebot.adapters import Event
 from nonebot.log import logger
 from nonebot_plugin_alconna import At, Image, Match, UniMessage
 from nonebot_plugin_uninfo import Uninfo
-from nonebot_plugin_uniref import RefContext, RefUnavailableError, encode_ref
+from nonebot_plugin_uniref import RefContext, RefUnavailableError
 
 from ...infra.steam_client import SteamAPIUnavailable
 from ...models import PlayerSummary
@@ -93,13 +93,13 @@ async def check_handle(refs: RefContext, session: Uninfo) -> None:
     client = get_steam_client()
     players = await client.get_player_summaries(steam_ids)
     if not players:
-        logger.warning(f"查询场景 {encode_ref(scene)} 好友状态返回空列表")
+        logger.warning(f"查询场景 {scene.encode()} 好友状态返回空列表")
         await UniMessage("连接 Steam API 失败，请稍后重试").finish()
 
     parent_name, avatar_url = extract_scene_display(session.scene, scene.id)
     friends, parent_avatar = await asyncio.gather(
         build_friend_status_items(players, client),
-        client.fetch_scene_avatar(encode_ref(scene), avatar_url),
+        client.fetch_scene_avatar(scene.encode(), avatar_url),
     )
     png_bytes = await get_renderer().render_friends_status(
         parent_avatar, parent_name, friends

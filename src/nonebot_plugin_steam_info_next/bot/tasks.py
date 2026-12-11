@@ -12,7 +12,7 @@ from nonebot.exception import ActionFailed
 from nonebot.log import logger
 from nonebot_plugin_alconna import Image, SerializeFailed, Target, Text, UniMessage
 from nonebot_plugin_apscheduler import scheduler
-from nonebot_plugin_uniref import SceneRef, encode_ref
+from nonebot_plugin_uniref import SceneRef
 
 from ..infra.steam_client import SteamAPIUnavailable
 from ..models import OwnedGame, PlayerSummary, StoreAppInfo, TrackedPlayer
@@ -91,14 +91,14 @@ async def broadcast_steam_info(
                 build_friend_status_items(
                     [item.summary for item in new_players], client
                 ),
-                client.fetch_scene_avatar(encode_ref(scene), avatar_url),
+                client.fetch_scene_avatar(scene.encode(), avatar_url),
             )
             image_bytes = await get_renderer().render_friends_status(
                 parent_avatar, parent_name, friends
             )
         except Exception as exc:
             logger.warning(
-                f"渲染场景 {encode_ref(scene)} 好友状态图失败，降级为纯文本播报: {exc!r}"
+                f"渲染场景 {scene.encode()} 好友状态图失败，降级为纯文本播报: {exc!r}"
             )
     elif cfg.steam_broadcast_type == "part":
         try:
@@ -107,7 +107,7 @@ async def broadcast_steam_info(
                 image_bytes = await get_renderer().render_play_changes(play_items)
         except Exception as exc:
             logger.warning(
-                f"渲染场景 {encode_ref(scene)} 状态变化卡片失败，降级为纯文本播报: {exc!r}"
+                f"渲染场景 {scene.encode()} 状态变化卡片失败，降级为纯文本播报: {exc!r}"
             )
 
     # 渲染期间若被禁用，取消投递过期消息。
@@ -123,7 +123,7 @@ async def broadcast_steam_info(
     try:
         await uni_msg.send(target=target, bot=bot)
     except (ActionFailed, SerializeFailed) as exc:
-        logger.warning(f"向场景 {encode_ref(scene)} 发送 Steam 播报失败: {exc!r}")
+        logger.warning(f"向场景 {scene.encode()} 发送 Steam 播报失败: {exc!r}")
         return False
     return True
 
@@ -142,7 +142,7 @@ def collect_scenes() -> list[_SceneSelection]:
         if delivery is None:
             if scene not in skipped_scenes:
                 logger.info(
-                    f"暂时跳过场景 {encode_ref(scene)} 的 Steam 播报：无兼容在线 Bot 或不在可达名单中，配置保留"
+                    f"暂时跳过场景 {scene.encode()} 的 Steam 播报：无兼容在线 Bot 或不在可达名单中，配置保留"
                 )
                 skipped_scenes.add(scene)
             continue
@@ -150,7 +150,7 @@ def collect_scenes() -> list[_SceneSelection]:
         if not steam_ids:
             continue
         if scene in skipped_scenes:
-            logger.info(f"场景 {encode_ref(scene)} 恢复可达，首轮仅建立基线")
+            logger.info(f"场景 {scene.encode()} 恢复可达，首轮仅建立基线")
             skipped_scenes.discard(scene)
 
         bot, _ = delivery
@@ -240,7 +240,7 @@ async def run_cycle() -> None:
                 scene, previous.players, current, bot=bot, target=target
             )
         except Exception as exc:
-            logger.exception(f"处理场景 {encode_ref(scene)} Steam 播报失败: {exc!r}")
+            logger.exception(f"处理场景 {scene.encode()} Steam 播报失败: {exc!r}")
             continue
 
         if sent and BROADCAST_SEND_DELAY > 0 and index < len(selected) - 1:
@@ -416,7 +416,7 @@ async def run_owned_games_cycle() -> None:
             image_bytes = await renderer.render_owned_games(card_items)
         except Exception as exc:
             logger.warning(
-                f"渲染场景 {encode_ref(scene)} 新游戏入库卡片失败，降级为纯文本播报: {exc!r}"
+                f"渲染场景 {scene.encode()} 新游戏入库卡片失败，降级为纯文本播报: {exc!r}"
             )
             text_content = format_owned_games_broadcast(
                 [(player.persona_name, games) for player, games in scene_additions],
@@ -430,12 +430,12 @@ async def run_owned_games_cycle() -> None:
             await uni_msg.send(target=target, bot=bot)
         except (ActionFailed, SerializeFailed) as exc:
             logger.warning(
-                f"向场景 {encode_ref(scene)} 发送 Steam 新游戏入库播报失败: {exc!r}"
+                f"向场景 {scene.encode()} 发送 Steam 新游戏入库播报失败: {exc!r}"
             )
             continue
         except Exception as exc:
             logger.exception(
-                f"向场景 {encode_ref(scene)} 发送 Steam 新游戏入库播报异常: {exc!r}"
+                f"向场景 {scene.encode()} 发送 Steam 新游戏入库播报异常: {exc!r}"
             )
             continue
 

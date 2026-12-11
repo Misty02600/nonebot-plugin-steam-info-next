@@ -9,7 +9,7 @@ from typing import Literal
 
 import msgspec
 from nonebot.log import logger
-from nonebot_plugin_uniref import SceneKind, SceneRef, UserRef, decode_ref, encode_ref
+from nonebot_plugin_uniref import SceneKind, SceneRef, UserRef
 
 from ..models import (
     BindRecord,
@@ -45,8 +45,8 @@ def _normalize_game_key(name: str) -> str:
 def _validate_scene_store(data: SceneDataStore) -> None:
     """校验场景引用合法性以及单场景内 Steam ID、用户引用的唯一性。"""
     for key, config in data.scenes.items():
-        scene = decode_ref(key)
-        if not isinstance(scene, SceneRef) or scene.type not in _SUPPORTED_SCENE_KINDS:
+        scene = SceneRef.decode(key)
+        if scene.type not in _SUPPORTED_SCENE_KINDS:
             raise ValueError("无效的群/文字场景引用")
 
         users: set[str] = set()
@@ -59,8 +59,7 @@ def _validate_scene_store(data: SceneDataStore) -> None:
             steam_ids.add(record.steam_id)
 
             if record.user_ref is not None:
-                if not isinstance(decode_ref(record.user_ref), UserRef):
-                    raise ValueError("无效的用户引用")
+                UserRef.decode(record.user_ref)
                 if record.user_ref in users:
                     raise ValueError(f"场景 {key} 存在重复用户绑定")
                 users.add(record.user_ref)
@@ -110,12 +109,12 @@ class SceneStore:
             raise
 
     def _get(self, scene: SceneRef) -> SceneConfig | None:
-        return self.data.scenes.get(encode_ref(scene))
+        return self.data.scenes.get(scene.encode())
 
     def _get_or_create(self, scene: SceneRef) -> SceneConfig:
         if scene.type not in _SUPPORTED_SCENE_KINDS:
             raise ValueError("仅支持群和文字场景")
-        return self.data.scenes.setdefault(encode_ref(scene), SceneConfig())
+        return self.data.scenes.setdefault(scene.encode(), SceneConfig())
 
     # ---- 绑定管理 ----
 
@@ -126,7 +125,7 @@ class SceneStore:
             ``bound`` 新增绑定；``updated`` 更新已有主号；``claimed`` 认领原监听号；
             ``occupied`` 目标 Steam ID 已被场景内其他成员绑定（未修改数据）。
         """
-        user_key = encode_ref(user)
+        user_key = user.encode()
         existing = self._get(scene)
         if existing is not None:
             by_steam = next((r for r in existing.binds if r.steam_id == steam_id), None)
@@ -176,7 +175,7 @@ class SceneStore:
         if config is None:
             return None
         if isinstance(target, UserRef):
-            user_key = encode_ref(target)
+            user_key = target.encode()
             record = next((r for r in config.binds if r.user_ref == user_key), None)
         else:
             record = next((r for r in config.binds if r.steam_id == target), None)
@@ -190,7 +189,7 @@ class SceneStore:
         config = self._get(scene)
         if config is None:
             return None
-        user_key = encode_ref(user)
+        user_key = user.encode()
         return next((r for r in config.binds if r.user_ref == user_key), None)
 
     def get_binds(self, scene: SceneRef) -> list[BindRecord]:
@@ -219,14 +218,11 @@ class SceneStore:
     def get_enabled_scenes(self, kind: BroadcastKind) -> list[SceneRef]:
         """返回启用指定播报类型（游玩状态或新游戏入库）的场景引用列表。"""
         attr = self._flag_attr(kind)
-        result: list[SceneRef] = []
-        for key, config in self.data.scenes.items():
-            if not getattr(config, attr):
-                continue
-            ref = decode_ref(key)
-            if isinstance(ref, SceneRef):
-                result.append(ref)
-        return result
+        return [
+            SceneRef.decode(key)
+            for key, config in self.data.scenes.items()
+            if getattr(config, attr)
+        ]
 
     def is_enabled(self, scene: SceneRef, kind: BroadcastKind) -> bool:
         """查询指定场景是否启用游玩状态或新游戏入库播报（默认开启）。"""

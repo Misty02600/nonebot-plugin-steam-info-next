@@ -12,7 +12,6 @@ from nonebot_plugin_uniref import (
     SceneKind,
     SceneRef,
     TargetUnavailableError,
-    encode_ref,
     ref_to_target,
 )
 
@@ -46,9 +45,7 @@ async def resolve_scene_display(bot: Bot, scene: SceneRef) -> tuple[str, str | N
     try:
         info = await interface.get_scene(scene_type, scene.id)
     except Exception as exc:
-        logger.debug(
-            f"查询场景 {encode_ref(scene)} 展示信息失败，使用默认回退: {exc!r}"
-        )
+        logger.debug(f"查询场景 {scene.encode()} 展示信息失败，使用默认回退: {exc!r}")
         return scene.id, None
     return extract_scene_display(info, scene.id)
 

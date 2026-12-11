@@ -689,7 +689,6 @@ async def test_all_broadcast_resolves_scene_display_with_parent_and_error_fallba
     task_rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from nonebot_plugin_uninfo import SceneType
-    from nonebot_plugin_uniref import encode_ref
 
     r = task_rig
     r.config.steam_broadcast_type = "all"
@@ -735,7 +734,7 @@ async def test_all_broadcast_resolves_scene_display_with_parent_and_error_fallba
         r.refs.qq, old, new, bot=qq_delivery[0], target=qq_delivery[1]
     )
     r.client.fetch_scene_avatar.assert_awaited_once_with(
-        encode_ref(r.refs.qq), "https://p.qlogo.cn/gh/1001/1001/"
+        r.refs.qq.encode(), "https://p.qlogo.cn/gh/1001/1001/"
     )
     assert r.renderer.render_friends_status.await_args.args[:2] == (
         b"scene-avatar",
@@ -749,7 +748,7 @@ async def test_all_broadcast_resolves_scene_display_with_parent_and_error_fallba
         r.refs.discord, old, new, bot=dc_delivery[0], target=dc_delivery[1]
     )
     r.client.fetch_scene_avatar.assert_awaited_once_with(
-        encode_ref(r.refs.discord), "https://cdn.discordapp.com/icons/9001/abc.png"
+        r.refs.discord.encode(), "https://cdn.discordapp.com/icons/9001/abc.png"
     )
     assert r.renderer.render_friends_status.await_args.args[:2] == (
         b"scene-avatar",
@@ -767,7 +766,7 @@ async def test_all_broadcast_resolves_scene_display_with_parent_and_error_fallba
     assert await r.tasks.broadcast_steam_info(
         r.refs.qq, old, new, bot=qq_delivery[0], target=qq_delivery[1]
     )
-    r.client.fetch_scene_avatar.assert_awaited_once_with(encode_ref(r.refs.qq), None)
+    r.client.fetch_scene_avatar.assert_awaited_once_with(r.refs.qq.encode(), None)
     assert r.renderer.render_friends_status.await_args.args[:2] == (
         b"scene-avatar",
         "1001",

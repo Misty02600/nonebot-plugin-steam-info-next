@@ -76,12 +76,10 @@ def test_scene_store_bind_watch_claim_and_reload(tmp_path: Path, identities) -> 
 def test_scene_store_rejects_duplicate_steam_id_in_same_scene(
     tmp_path: Path, identities
 ) -> None:
-    from nonebot_plugin_uniref import encode_ref
-
     from nonebot_plugin_steam_info_next.infra.storage import SceneStore
 
     path = tmp_path / "groups.json"
-    scene_key = encode_ref(identities.qq)
+    scene_key = identities.qq.encode()
     raw = json.dumps(
         {
             "version": 1,
@@ -89,11 +87,11 @@ def test_scene_store_rejects_duplicate_steam_id_in_same_scene(
                 scene_key: {
                     "binds": [
                         {
-                            "user_ref": encode_ref(identities.user),
+                            "user_ref": identities.user.encode(),
                             "steam_id": "76561198000000001",
                         },
                         {
-                            "user_ref": encode_ref(identities.user2),
+                            "user_ref": identities.user2.encode(),
                             "steam_id": "76561198000000001",
                         },
                     ]
@@ -123,13 +121,11 @@ def test_scene_store_rejects_invalid_schema_without_modifying_it(
 
 
 def test_scene_store_ignored_games_compat_and_crud(tmp_path: Path, identities) -> None:
-    from nonebot_plugin_uniref import encode_ref
-
     from nonebot_plugin_steam_info_next.infra.storage import SceneStore
 
     # 缺少 ignored_games 字段时向后兼容加载
     path = tmp_path / "groups.json"
-    scene_key = encode_ref(identities.qq)
+    scene_key = identities.qq.encode()
     path.write_bytes(
         json.dumps(
             {
@@ -177,8 +173,6 @@ def test_scene_store_ignored_games_compat_and_crud(tmp_path: Path, identities) -
 def test_scene_store_owned_games_toggle_and_owned_games_store(
     tmp_path: Path, identities
 ) -> None:
-    from nonebot_plugin_uniref import encode_ref
-
     from nonebot_plugin_steam_info_next.infra.storage import (
         OwnedGamesStore,
         SceneStore,
@@ -202,18 +196,16 @@ def test_scene_store_owned_games_toggle_and_owned_games_store(
     reloaded = SceneStore(groups_path)
     assert not reloaded.is_enabled(identities.qq, "library")
     saved_disabled = json.loads(groups_path.read_text(encoding="utf-8"))
-    assert saved_disabled["scenes"][encode_ref(identities.qq)]["play_enabled"] is False
-    assert (
-        saved_disabled["scenes"][encode_ref(identities.qq)]["library_enabled"] is False
-    )
+    assert saved_disabled["scenes"][identities.qq.encode()]["play_enabled"] is False
+    assert saved_disabled["scenes"][identities.qq.encode()]["library_enabled"] is False
 
     reloaded.set_enabled(identities.qq, "play", True)
     reloaded.set_enabled(identities.qq, "library", True)
     assert reloaded.is_enabled(identities.qq, "play")
     assert reloaded.is_enabled(identities.qq, "library")
     saved = json.loads(groups_path.read_text(encoding="utf-8"))
-    assert "play_enabled" not in saved["scenes"][encode_ref(identities.qq)]
-    assert "library_enabled" not in saved["scenes"][encode_ref(identities.qq)]
+    assert "play_enabled" not in saved["scenes"][identities.qq.encode()]
+    assert "library_enabled" not in saved["scenes"][identities.qq.encode()]
 
     # OwnedGamesStore：首次建基线、只增不减合并、持久化与损坏回退
     owned_path = tmp_path / "owned_games.json"
