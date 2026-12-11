@@ -16,10 +16,11 @@
 STEAM_API_KEY=["你的 Steam Web API Key"]
 # 可选配置
 # STEAM_PROXY=http://127.0.0.1:7890
-# STEAM_REQUEST_INTERVAL=300
+# STEAM_REQUEST_INTERVAL=60
 # STEAM_BROADCAST_SEND_DELAY=2.0
 # STEAM_BROADCAST_TYPE=part        # all / part / none
 # STEAM_DISABLE_BROADCAST_ON_STARTUP=false
+# STEAM_STOP_CONFIRM_COUNT=2       # 停玩连续确认次数，设为 1 时立即播报
 # STEAM_FONT_REGULAR_PATH=fonts/MiSans-Regular.ttf
 # STEAM_FONT_LIGHT_PATH=fonts/MiSans-Light.ttf
 # STEAM_FONT_BOLD_PATH=fonts/MiSans-Bold.ttf

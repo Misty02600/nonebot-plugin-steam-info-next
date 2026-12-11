@@ -23,8 +23,13 @@ if TYPE_CHECKING:
 class SteamInfoState:
     """玩家游玩状态快照（纯内存，按 Steam ID 索引）。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, stop_confirm_count: int = 2) -> None:
+        if stop_confirm_count < 1:
+            raise ValueError("stop_confirm_count 必须大于等于 1")
+        self._stop_confirm_count = stop_confirm_count
         self._players: dict[str, TrackedPlayer] = {}
+        # steam_id -> (连续未上报游戏的次数, 首次缺失时的时间戳)
+        self._pending_stops: dict[str, tuple[int, int]] = {}
 
     def update(
         self,
@@ -33,7 +38,7 @@ class SteamInfoState:
         active_ids: set[str] | None = None,
         now: int | None = None,
     ) -> None:
-        """写入最新玩家状态并维护各自的游戏开始时间。
+        """写入最新玩家状态，维护游戏开始时间与停玩连续确认防抖。
 
         当传入 ``active_ids`` 时，不在本次返回结果中但仍在跟踪名单里的玩家会保留原快照，
         避免分批接口部分失败时误判离线或丢失开始时间。
@@ -43,29 +48,54 @@ class SteamInfoState:
 
         timestamp = int(time.time()) if now is None else now
         next_players: dict[str, TrackedPlayer] = {}
+        next_pending_stops: dict[str, tuple[int, int]] = {}
 
         if active_ids is not None:
             for steam_id, tracked in self._players.items():
                 if steam_id in active_ids:
                     next_players[steam_id] = tracked
+                    if steam_id in self._pending_stops:
+                        next_pending_stops[steam_id] = self._pending_stops[steam_id]
 
         for summary in players:
-            old = self._players.get(summary.steam_id)
+            steam_id = summary.steam_id
+            old = self._players.get(steam_id)
             new_game = summary.game_name
 
             if new_game is None:
-                start_time = None
-            elif old is None or old.summary.game_name != new_game:
+                game_end_time: int | None = None
+                # 仅对原本在玩的玩家累计停玩缺失次数，未达阈值前沿用旧快照以防抖。
+                if old is not None and old.summary.game_name is not None:
+                    prev_misses, first_miss_ts = self._pending_stops.get(
+                        steam_id, (0, timestamp)
+                    )
+                    misses = prev_misses + 1
+                    if misses < self._stop_confirm_count:
+                        next_players[steam_id] = old
+                        next_pending_stops[steam_id] = (misses, first_miss_ts)
+                        continue
+                    game_end_time = first_miss_ts
+                next_pending_stops.pop(steam_id, None)
+                next_players[steam_id] = TrackedPlayer(
+                    summary=summary,
+                    game_start_time=None,
+                    game_end_time=game_end_time,
+                )
+                continue
+
+            next_pending_stops.pop(steam_id, None)
+            if old is None or old.summary.game_name != new_game:
                 start_time = timestamp
             else:
                 start_time = old.game_start_time
 
-            next_players[summary.steam_id] = TrackedPlayer(
+            next_players[steam_id] = TrackedPlayer(
                 summary=summary,
                 game_start_time=start_time,
             )
 
         self._players = next_players
+        self._pending_stops = next_pending_stops
 
     def get_players(self, steam_ids: Sequence[str]) -> list[TrackedPlayer]:
         """按指定 Steam ID 列表返回当前已缓存的玩家快照。"""
@@ -117,13 +147,21 @@ def format_play_changes(
             lines.append(f"{player.persona_name} 开始玩 {player.game_name or ''} 了")
             continue
 
-        duration = format_duration(current_ts - (change.previous.game_start_time or 0))
         if change.kind == "change":
+            duration = format_duration(
+                current_ts - (change.previous.game_start_time or 0)
+            )
             lines.append(
                 f"{player.persona_name} 玩了 {duration} "
                 f"{old_player.game_name or ''} 后，开始玩 {player.game_name or ''} 了"
             )
         else:
+            end_ts = (
+                change.current.game_end_time
+                if change.current.game_end_time is not None
+                else current_ts
+            )
+            duration = format_duration(end_ts - (change.previous.game_start_time or 0))
             lines.append(
                 f"{player.persona_name} 玩了 {duration} {old_player.game_name or ''} 后不玩了"
             )

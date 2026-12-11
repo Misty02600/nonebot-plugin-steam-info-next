@@ -46,10 +46,11 @@ class PlayerSummary:
 
 @dataclass(frozen=True, slots=True)
 class TrackedPlayer:
-    """带游戏开始时间戳的玩家状态快照。"""
+    """带游戏开始与停玩时间戳的玩家状态快照。"""
 
     summary: PlayerSummary
     game_start_time: int | None = None
+    game_end_time: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

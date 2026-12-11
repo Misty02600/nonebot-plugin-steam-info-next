@@ -45,7 +45,7 @@ def get_steam_client() -> SteamAPIClient:
 
 @cache
 def get_steam_state() -> SteamInfoState:
-    return SteamInfoState()
+    return SteamInfoState(stop_confirm_count=get_config().steam_stop_confirm_count)
 
 
 @cache

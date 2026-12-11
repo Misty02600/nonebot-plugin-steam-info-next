@@ -14,7 +14,7 @@ class Config(BaseModel):
     )
     steam_proxy: str | None = Field(default=None, description="HTTP 代理地址")
     steam_request_interval: int = Field(
-        default=300,
+        default=60,
         description="Steam 状态轮询间隔（秒）",
     )
     steam_broadcast_send_delay: float = Field(
@@ -28,6 +28,11 @@ class Config(BaseModel):
     steam_disable_broadcast_on_startup: bool = Field(
         default=False,
         description="是否跳过 Bot 连接时的 Steam 状态预取；首轮始终只建立基线",
+    )
+    steam_stop_confirm_count: int = Field(
+        default=2,
+        ge=1,
+        description="确认玩家停止游玩所需的连续空状态轮询次数；设为 1 时立即播报停玩",
     )
     steam_font_regular_path: str = Field(
         default="fonts/MiSans-Regular.ttf",

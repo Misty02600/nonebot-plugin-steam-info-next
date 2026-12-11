@@ -411,3 +411,88 @@ async def test_run_cycle_partial_batch_failure_retains_previous_players(
     assert "Hollow Knight" in sent_text
     assert "steam-2" not in sent_text
     assert "不玩了" not in sent_text
+
+
+async def test_run_cycle_stop_debounce_and_immediate_mode(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+
+    from nonebot_plugin_steam_info_next.services import SteamInfoState
+
+    r = task_rig
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface(
+            [SimpleNamespace(id="1001", type=SceneType.GROUP)]
+        ),
+    )
+    await r.availability.initialize(r.qq)
+
+    # 默认阈值=2：建立基线为游玩 Elden Ring
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Elden Ring")
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+    initial_start_time = r.tasks.baselines[r.refs.qq].players[0].game_start_time
+
+    # 首次漏报不播报停玩，且基线保留原在玩状态与开始时间
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+    assert r.tasks.baselines[r.refs.qq].players[0].summary.game_name == "Elden Ring"
+    assert r.tasks.baselines[r.refs.qq].players[0].game_start_time == initial_start_time
+
+    # 中间恢复同款游戏：延续原 game_start_time，不触发任何播报
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Elden Ring")
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+    assert r.tasks.baselines[r.refs.qq].players[0].game_start_time == initial_start_time
+
+    # 缺失 1 轮后直接切新游戏：播报 change
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Hollow Knight")
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_awaited_once()
+    change_text = str(r.qq_send.await_args.kwargs["message"])
+    assert "Elden Ring" in change_text
+    assert "Hollow Knight" in change_text
+
+    # 连续 2 次缺失后才播报停玩
+    r.qq_send.reset_mock()
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+
+    await r.tasks.run_cycle()
+    r.qq_send.assert_awaited_once()
+    stop_text = str(r.qq_send.await_args.kwargs["message"])
+    assert "Hollow Knight" in stop_text
+    assert "不玩了" in stop_text
+
+    # 阈值=1：首次缺失即立即播报停玩
+    immediate_state = SteamInfoState(stop_confirm_count=1)
+    monkeypatch.setattr(r.tasks, "get_steam_state", lambda: immediate_state)
+    r.tasks.baselines.clear()
+    r.qq_send.reset_mock()
+
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game="Balatro")]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_awaited_once()
+    immediate_text = str(r.qq_send.await_args.kwargs["message"])
+    assert "Balatro" in immediate_text
+    assert "不玩了" in immediate_text
