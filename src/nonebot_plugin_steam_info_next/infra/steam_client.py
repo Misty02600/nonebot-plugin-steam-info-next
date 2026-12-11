@@ -28,6 +28,10 @@ _DEFAULT_TIMEOUT = httpx.Timeout(15.0)
 _MAX_ASSET_CONCURRENCY = 4
 
 
+class SteamAPIUnavailable(Exception):
+    """Steam Web API 请求全部失败或返回异常响应结构。"""
+
+
 def _parse_player_summary(raw: dict[str, Any]) -> PlayerSummary | None:
     """将单条 Steam Web API 玩家字典解析为强类型 PlayerSummary。"""
     steam_id = raw.get("steamid")
@@ -157,6 +161,31 @@ class SteamAPIClient:
                 if parsed is not None:
                     result.append(parsed)
         return result
+
+    async def lookup_player(self, steam_id: str) -> PlayerSummary | None:
+        """单查校验指定 Steam ID，不做长退避重试以避免阻塞交互命令。
+
+        Returns:
+            查到的玩家摘要；Steam 确认无此账号时返回 ``None``。
+
+        Raises:
+            SteamAPIUnavailable: 所有 API Key 均未拿到合法响应。
+        """
+        payload = await self._request_summaries_with_retry([steam_id], max_retries=0)
+        if not isinstance(payload, dict):
+            raise SteamAPIUnavailable("Steam API 暂时不可用")
+        response_body = payload.get("response")
+        if not isinstance(response_body, dict):
+            raise SteamAPIUnavailable("Steam API 返回结构异常")
+        raw_players = response_body.get("players")
+        if not isinstance(raw_players, list):
+            raise SteamAPIUnavailable("Steam API 缺少 players 列表")
+        for raw in raw_players:
+            if isinstance(raw, dict):
+                parsed = _parse_player_summary(raw)
+                if parsed is not None:
+                    return parsed
+        return None
 
     def _cache_path(self, filename: str) -> Path | None:
         return self._cache_dir / filename if self._cache_dir is not None else None
@@ -424,14 +453,18 @@ class SteamAPIClient:
         return AchievementItem(name=name, image=image)
 
     async def _request_summaries_with_retry(
-        self, steam_ids: Sequence[str]
+        self,
+        steam_ids: Sequence[str],
+        *,
+        max_retries: int | None = None,
     ) -> dict[str, Any] | None:
         """带限流退避与 Key 轮换的 GetPlayerSummaries 请求。"""
         steamids_str = ",".join(steam_ids)
         http = self._get_http()
+        retries = self._max_retries if max_retries is None else max_retries
 
         for api_key in self._api_keys:
-            for attempt in range(self._max_retries + 1):
+            for attempt in range(retries + 1):
                 try:
                     response = await http.get(
                         STEAM_SUMMARIES_URL,
@@ -442,7 +475,13 @@ class SteamAPIClient:
                     wait_time = self._backoff_factor ** (attempt + 1)
                 else:
                     if response.status_code == 200:
-                        data = response.json()
+                        try:
+                            data = response.json()
+                        except ValueError as exc:
+                            logger.warning(
+                                f"Steam API 返回非合法 JSON，切换下一个 Key: {exc!r}"
+                            )
+                            break
                         return data if isinstance(data, dict) else None
                     if response.status_code == 429:
                         reason = "限流（429）"
@@ -459,13 +498,13 @@ class SteamAPIClient:
                         logger.warning(f"Steam API {detail}，切换下一个 Key")
                         break
 
-                if attempt >= self._max_retries:
+                if attempt >= retries:
                     logger.warning(
                         f"Steam API {reason}达到最大重试次数，切换下一个 Key"
                     )
                     break
                 logger.warning(
-                    f"Steam API {reason}，等待 {wait_time:.1f} 秒后重试（{attempt + 1}/{self._max_retries}）"
+                    f"Steam API {reason}，等待 {wait_time:.1f} 秒后重试（{attempt + 1}/{retries}）"
                 )
                 await asyncio.sleep(wait_time)
 

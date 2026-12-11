@@ -11,6 +11,18 @@ from nonebug import App
 from .fake import fake_group_message_event_v11, fake_private_message_event_v11
 
 
+def _summary(steam_id: str, name: str):
+    from nonebot_plugin_steam_info_next.models import PlayerSummary
+
+    return PlayerSummary(
+        steam_id=steam_id,
+        persona_name=name,
+        avatar_full="https://example.com/af.jpg",
+        avatar_hash="hash",
+        persona_state=1,
+    )
+
+
 @pytest.fixture(autouse=True)
 def _isolate_handler_test(monkeypatch: pytest.MonkeyPatch) -> None:
     """跳过连接期群列表查询，并清空 Uninfo 会话缓存保证用例顺序无关。"""
@@ -35,15 +47,24 @@ def _expect_group_session(ctx, group_id: int, user_id: int) -> None:
     )
 
 
-async def test_bind_nickname_and_unbind_commands(
+async def test_bind_watch_claim_and_unbind_commands(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store
 ) -> None:
     from nonebot_plugin_uniref import SceneKind
 
     from nonebot_plugin_steam_info_next.bot import runtime
     from nonebot_plugin_steam_info_next.bot.handlers import bind as bind_mod
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIUnavailable
 
+    async def fake_lookup(steam_id: str):
+        if steam_id == "76561197960278073":
+            return _summary(steam_id, "Alice")
+        return None
+
+    fake_client = AsyncMock()
+    fake_client.lookup_player = AsyncMock(side_effect=fake_lookup)
     monkeypatch.setattr(bind_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(bind_mod, "get_steam_client", lambda: fake_client)
     monkeypatch.setitem(
         runtime.get_availability().snapshots,
         "OneBot V11",
@@ -70,7 +91,32 @@ async def test_bind_nickname_and_unbind_commands(
         _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(
             group_event,
-            Message("已绑定你的 Steam ID 为 76561197960278073"),
+            Message("已绑定你的 Steam ID 为 Alice（76561197960278073）"),
+            result=None,
+        )
+        ctx.should_finished(bind_mod.bind)
+
+        # 查无此人拦截
+        missing_event = fake_group_message_event_v11(
+            message=Message("steambind 54321"), group_id=1001, user_id=43
+        )
+        ctx.receive_event(bot, missing_event)
+        _expect_group_session(ctx, 1001, 43)
+        ctx.should_call_send(
+            missing_event,
+            Message("未找到该 Steam 账号，请检查输入"),
+            result=None,
+        )
+        ctx.should_finished(bind_mod.bind)
+
+        # 已被他人绑定的 Steam ID 拒绝抢占
+        occupied_event = fake_group_message_event_v11(
+            message=Message("steambind 12345"), group_id=1001, user_id=43
+        )
+        ctx.receive_event(bot, occupied_event)
+        ctx.should_call_send(
+            occupied_event,
+            Message("该 Steam 账号已被其他成员绑定"),
             result=None,
         )
         ctx.should_finished(bind_mod.bind)
@@ -79,28 +125,86 @@ async def test_bind_nickname_and_unbind_commands(
     assert known_groups is not None
     assert "1001" in known_groups
 
-    async with app.test_matcher(bind_mod.set_nickname) as ctx:
+    # 管理员追加监听号（含 API 不可用降级保存）
+    fake_client.lookup_player.side_effect = SteamAPIUnavailable("down")
+    async with app.test_matcher(bind_mod.add_watch) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
-        event = fake_group_message_event_v11(
-            message=Message("steamnickname 小米 大王"), group_id=1001, user_id=42
+
+        member_add = fake_group_message_event_v11(
+            message=Message("steamadd 23456"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
         )
-        ctx.receive_event(bot, event)
+        ctx.receive_event(bot, member_add)
+        ctx.should_call_send(member_add, Message("仅管理员可以使用该命令"), result=None)
+        ctx.should_finished(bind_mod.add_watch)
+
+        admin_add = fake_group_message_event_v11(
+            message=Message("steamadd 23456"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_add)
+        _expect_group_session(ctx, 1001, 99)
         ctx.should_call_send(
-            event,
-            Message("已设置你的昵称为 小米 大王，将在 Steam 播报中显示"),
+            admin_add,
+            Message(
+                "已添加 Steam 账号：76561197960289184（暂无法连接 Steam API 校验，已先保存）"
+            ),
             result=None,
         )
-        ctx.should_finished(bind_mod.set_nickname)
+        ctx.should_finished(bind_mod.add_watch)
 
+    # 非管理员带参解绑被拦截；管理员可按好友代码清理监听号、按 @ 解绑成员
     async with app.test_matcher(bind_mod.unbind) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
-        event = fake_group_message_event_v11(
-            message=Message("steamunbind"), group_id=1001, user_id=42
+
+        member_unbind_other = fake_group_message_event_v11(
+            message=Message("steamunbind 23456"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
         )
-        ctx.receive_event(bot, event)
-        ctx.should_call_send(event, Message("已解绑 Steam ID"), result=None)
+        ctx.receive_event(bot, member_unbind_other)
+        ctx.should_call_send(
+            member_unbind_other,
+            Message("仅管理员可以解绑其他账号"),
+            result=None,
+        )
+        ctx.should_finished(bind_mod.unbind)
+
+        admin_unbind_id = fake_group_message_event_v11(
+            message=Message("steamunbind 23456"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_unbind_id)
+        ctx.should_call_send(
+            admin_unbind_id,
+            Message("已解绑 Steam ID：76561197960289184"),
+            result=None,
+        )
+        ctx.should_finished(bind_mod.unbind)
+
+        admin_unbind_at = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steamunbind "), MessageSegment.at(42)]
+            ),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_unbind_at)
+        ctx.should_call_send(
+            admin_unbind_at,
+            Message("已解绑该用户的 Steam ID"),
+            result=None,
+        )
         ctx.should_finished(bind_mod.unbind)
 
 
@@ -140,7 +244,7 @@ async def test_disable_command_enforces_admin_permission(
         ctx.should_finished(manage_mod.disable)
 
 
-async def test_help_check_and_info_commands(
+async def test_help_list_check_and_info_commands(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
 ) -> None:
     from nonebot_plugin_steam_info_next.bot.handlers import query as query_mod
@@ -179,9 +283,24 @@ async def test_help_check_and_info_commands(
         )
         ctx.should_finished(query_mod.check)
 
-    # 测试 steaminfo @某人 路径
+    # 空列表提示
+    async with app.test_matcher(query_mod.list_binds) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        event = fake_group_message_event_v11(
+            message=Message("steamlist"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(event, Message("当前还没有绑定Steam账号"), result=None)
+        ctx.should_finished(query_mod.list_binds)
+
+    # 测试 steamlist（部分返回时按条降级，且标出监听号）与 steaminfo @某人
     scene_store.bind(identities.qq, identities.user2, "76561197960278073")
+    scene_store.add_watch(identities.qq, "76561197960289184")
     fake_client = AsyncMock()
+    fake_client.get_player_summaries = AsyncMock(
+        return_value=[_summary("76561197960278073", "Bob")]
+    )
     fake_client.get_player_profile = AsyncMock(
         return_value=PlayerProfile(
             player_name="Bob", description="hi", avatar=b"avatar"
@@ -191,6 +310,20 @@ async def test_help_check_and_info_commands(
     fake_renderer.render_player_profile = AsyncMock(return_value=b"\x89PNGfake")
     monkeypatch.setattr(query_mod, "get_steam_client", lambda: fake_client)
     monkeypatch.setattr(query_mod, "get_renderer", lambda: fake_renderer)
+
+    async with app.test_matcher(query_mod.list_binds) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        event = fake_group_message_event_v11(
+            message=Message("steamlist"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, event)
+        expected = (
+            "- Bob | 好友代码 12345 | ID 76561197960278073\n"
+            "- 未知玩家 [监听] | 好友代码 23456 | ID 76561197960289184"
+        )
+        ctx.should_call_send(event, Message(expected), result=None)
+        ctx.should_finished(query_mod.list_binds)
 
     async with app.test_matcher(query_mod.info) as ctx:
         adapter = nonebot.get_adapter(Adapter)

@@ -30,12 +30,6 @@ _STATIC_ICON_NAMES = (
 )
 
 
-def format_display_name(name: str, nickname: str | None = None) -> str:
-    """格式化带可选群昵称的玩家展示名。"""
-    cleaned = nickname.strip() if nickname else ""
-    return f"{name} ({cleaned})" if cleaned else name
-
-
 def _load_font_resources(
     light_path: Path, regular_path: Path, bold_path: Path
 ) -> list[FontResource]:
@@ -196,7 +190,7 @@ class SteamCardRenderer:
                         else f"accent-bar-{style}",
                         "name_class": f"name-{style}",
                         "detail_class": f"detail-{style}",
-                        "display_name": format_display_name(item.name, item.nickname),
+                        "display_name": item.name,
                         "detail_text": detail_text,
                     }
                 )
@@ -237,9 +231,7 @@ class SteamCardRenderer:
             serialized.append(
                 {
                     "avatar_src": avatar_src,
-                    "display_name": format_display_name(
-                        item.friend_name, item.nickname
-                    ),
+                    "display_name": item.friend_name,
                     "game_name": item.game_name,
                 }
             )

@@ -69,19 +69,18 @@ async def broadcast_steam_info(
     cfg = get_config()
     client = get_steam_client()
     renderer = get_renderer()
-    nicknames = scene_store.get_nicknames(scene)
     image_bytes: bytes | None = None
 
     if cfg.steam_broadcast_type == "all":
         friends = await build_friend_status_items(
-            [item.summary for item in new_players], client, nicknames
+            [item.summary for item in new_players], client
         )
         parent_avatar, parent_name = scene_store.get_info(scene)
         image_bytes = await renderer.render_friends_status(
             parent_avatar, parent_name, friends
         )
     elif cfg.steam_broadcast_type == "part":
-        start_items = await build_start_gaming_items(changes, client, nicknames)
+        start_items = await build_start_gaming_items(changes, client)
         if start_items:
             image_bytes = await renderer.render_start_gaming(start_items)
 

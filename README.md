@@ -30,8 +30,9 @@ STEAM_API_KEY=["你的 Steam Web API Key"]
 | 指令 | 别名 | 说明 | 权限 |
 | --- | --- | --- | --- |
 | `steambind <ID/好友代码>` | `绑定steam` | 绑定当前群/频道的 Steam 账号 | 成员 |
-| `steamunbind` | `解绑steam` | 解绑当前群/频道的 Steam 账号 | 成员 |
-| `steamnickname <昵称>` | `steam昵称` | 设置当前场景内的显示昵称 | 成员 |
+| `steamadd <ID/好友代码>` | `添加steam` | 添加 Steam 账号 | 管理员 |
+| `steamunbind [@某人/ID]` | `解绑steam` | 解绑当前群/频道的 Steam 账号 | 成员 / 管理员 |
+| `steamlist` | `steam列表` | 列出已绑定的 Steam 账号 | 成员 |
 | `steamcheck` | `查看steam` / `查steam` | 渲染当前场景好友状态总览图 | 成员 |
 | `steaminfo [@某人/ID]` | `steam信息` | 渲染 Steam 个人主页卡片 | 成员 |
 | `steamenable` | `启用steam` | 启用当前场景 Steam 播报 | 管理员 |

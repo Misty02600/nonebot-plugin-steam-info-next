@@ -6,19 +6,20 @@ import calendar
 import time
 
 STEAM_ID_OFFSET = 76561197960265728
+_MAX_ACCOUNT_ID = (1 << 32) - 1
 
 
 def parse_steam_id(raw: str) -> str | None:
-    """将 Steam 好友代码或 64 位 Steam ID 统一解析为 64 位字符串。"""
+    """将 32 位好友代码或 64 位个人 Steam ID 统一解析为 64 位字符串。"""
     cleaned = raw.strip()
     if not (cleaned.isascii() and cleaned.isdecimal()):
         return None
     value = int(cleaned)
-    if value <= 0:
-        return None
-    if value < STEAM_ID_OFFSET:
+    if 1 <= value <= _MAX_ACCOUNT_ID:
         return str(value + STEAM_ID_OFFSET)
-    return cleaned
+    if STEAM_ID_OFFSET < value <= STEAM_ID_OFFSET + _MAX_ACCOUNT_ID:
+        return cleaned
+    return None
 
 
 def to_friend_code(steam_id: str) -> str:

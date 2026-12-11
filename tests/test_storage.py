@@ -6,47 +6,109 @@ from pathlib import Path
 import pytest
 
 
-def test_scene_store_bind_update_disable_and_reload(tmp_path: Path, identities) -> None:
+def test_scene_store_bind_watch_claim_and_reload(tmp_path: Path, identities) -> None:
     from nonebot_plugin_steam_info_next.infra.storage import SceneStore
 
     path = tmp_path / "groups.json"
     store = SceneStore(path)
 
-    assert not store.bind(identities.qq, identities.user, "76561198000000001")
-    assert store.set_nickname(identities.qq, identities.user, "小王")
-    assert not store.set_nickname(identities.qq, identities.user2, "未绑定")
-
-    # 更新已有绑定时保留昵称
-    assert store.bind(identities.qq, identities.user, "76561198000000002")
+    # 个人绑定与改绑
+    assert store.bind(identities.qq, identities.user, "76561198000000001") == "bound"
+    assert store.bind(identities.qq, identities.user, "76561198000000002") == "updated"
     updated = store.get_bind(identities.qq, identities.user)
     assert updated is not None
     assert updated.steam_id == "76561198000000002"
-    assert updated.nickname == "小王"
-    assert store.get_nicknames(identities.qq) == {"76561198000000002": "小王"}
+
+    # 其他成员不可抢占已被绑定的 Steam ID
+    assert (
+        store.bind(identities.qq, identities.user2, "76561198000000002") == "occupied"
+    )
+
+    # 管理员追加独立监听号、重复添加以及遇到真人已绑拒绝
+    assert store.add_watch(identities.qq, "76561198000000003") == "added"
+    assert store.add_watch(identities.qq, "76561198000000003") == "exists"
+    assert store.add_watch(identities.qq, "76561198000000002") == "occupied"
+
+    # 真人认领无主监听号：若本人有旧主号则替换旧主号
+    assert store.bind(identities.qq, identities.user2, "76561198000000004") == "bound"
+    assert store.bind(identities.qq, identities.user2, "76561198000000003") == "claimed"
+    claimed = store.get_bind(identities.qq, identities.user2)
+    assert claimed is not None
+    assert claimed.steam_id == "76561198000000003"
+    assert "76561198000000004" not in store.get_all_steam_ids(identities.qq)
+
+    # 再追加一个纯监听号，验证 user_ref=None 持久化与重载
+    assert store.add_watch(identities.qq, "76561198000000005") == "added"
 
     # 同 ID 不同平台互不冲突
-    assert not store.bind(
-        identities.discord, identities.discord_user, "76561198000000009"
+    assert (
+        store.bind(identities.discord, identities.discord_user, "76561198000000002")
+        == "bound"
     )
-    assert store.get_all_steam_ids(identities.qq) == ["76561198000000002"]
-    assert store.get_all_steam_ids(identities.discord) == ["76561198000000009"]
+    assert store.get_all_steam_ids(identities.discord) == ["76561198000000002"]
 
     avatar_bytes = b"\x89PNG\r\n\x1a\nfake-avatar"
     store.update_info(identities.qq, avatar_bytes, "测试群")
-
     store.disable(identities.qq)
     assert store.is_disabled(identities.qq)
     assert store.get_enabled_scenes() == [identities.discord]
 
-    # 重新实例化后从磁盘无损还原
+    # 重新实例化后从磁盘无损还原（含 user_ref=None 的监听号）
     reloaded = SceneStore(path)
     assert reloaded.is_disabled(identities.qq)
     assert reloaded.get_info(identities.qq) == (avatar_bytes, "测试群")
+    binds = reloaded.get_binds(identities.qq)
+    assert len(binds) == 3
+    watch = next(r for r in binds if r.steam_id == "76561198000000005")
+    assert watch.user_ref is None
+
     reloaded.enable(identities.qq)
     assert not reloaded.is_disabled(identities.qq)
 
-    reloaded.remove_bind(identities.qq, identities.user)
+    removed_user = reloaded.remove_bind(identities.qq, identities.user)
+    assert removed_user is not None
+    assert removed_user.steam_id == "76561198000000002"
     assert reloaded.get_bind(identities.qq, identities.user) is None
+
+    removed_watch = reloaded.remove_bind_by_steam_id(identities.qq, "76561198000000005")
+    assert removed_watch is not None
+    assert removed_watch.user_ref is None
+    assert reloaded.remove_bind_by_steam_id(identities.qq, "76561198000000005") is None
+
+
+def test_scene_store_rejects_duplicate_steam_id_in_same_scene(
+    tmp_path: Path, identities
+) -> None:
+    from nonebot_plugin_uniref import encode_ref
+
+    from nonebot_plugin_steam_info_next.infra.storage import SceneStore
+
+    path = tmp_path / "groups.json"
+    scene_key = encode_ref(identities.qq)
+    raw = json.dumps(
+        {
+            "version": 2,
+            "scenes": {
+                scene_key: {
+                    "binds": [
+                        {
+                            "user_ref": encode_ref(identities.user),
+                            "steam_id": "76561198000000001",
+                        },
+                        {
+                            "user_ref": encode_ref(identities.user2),
+                            "steam_id": "76561198000000001",
+                        },
+                    ]
+                }
+            },
+        }
+    ).encode("utf-8")
+    path.write_bytes(raw)
+
+    with pytest.raises(ValueError, match="重复 Steam ID：76561198000000001"):
+        SceneStore(path)
+    assert path.read_bytes() == raw
 
 
 def test_scene_store_rejects_legacy_v1_file_without_modifying_it(

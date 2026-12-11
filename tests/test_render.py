@@ -32,7 +32,6 @@ async def test_render_friends_status_covers_all_sections() -> None:
             steam_id="1",
             avatar=avatar,
             name="Alice",
-            nickname="阿丽",
             status="Elden Ring",
             personastate=4,
             avatar_frame=avatar,
@@ -78,9 +77,7 @@ async def test_render_start_gaming_supports_single_and_stacked_cards() -> None:
     )
     stacked = await renderer.render_start_gaming(
         [
-            StartGamingItem(
-                avatar=avatar, friend_name="Alice", game_name="Hades II", nickname="A"
-            ),
+            StartGamingItem(avatar=avatar, friend_name="Alice", game_name="Hades II"),
             StartGamingItem(avatar=avatar, friend_name="Bob", game_name="Balatro"),
         ]
     )

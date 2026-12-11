@@ -225,3 +225,55 @@ async def test_get_player_profile_unescapes_html_entities(
         assert profile.description == "Hi & \"quoted\"\n<tag> 'ok'"
     finally:
         await client.aclose()
+
+
+async def test_lookup_player_distinguishes_found_not_found_and_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+        SteamAPIUnavailable,
+    )
+
+    mode = "found"
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if mode == "found":
+            return httpx.Response(200, json={"response": {"players": [_raw_player()]}})
+        if mode == "empty":
+            return httpx.Response(200, json={"response": {"players": []}})
+        if mode == "bad_json":
+            return httpx.Response(200, text="<html>not json</html>")
+        if mode == "bad_shape":
+            return httpx.Response(200, json={"response": {}})
+        return httpx.Response(503)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], max_retries=3)
+    try:
+        found = await client.lookup_player("76561198000000001")
+        assert found is not None
+        assert found.persona_name == "Alice"
+
+        mode = "empty"
+        assert await client.lookup_player("76561198000000001") is None
+
+        # 503 时 max_retries=0 不重试、直接抛 SteamAPIUnavailable
+        mode = "503"
+        calls = 0
+        with pytest.raises(SteamAPIUnavailable):
+            await client.lookup_player("76561198000000001")
+        assert calls == 1
+
+        mode = "bad_json"
+        with pytest.raises(SteamAPIUnavailable):
+            await client.lookup_player("76561198000000001")
+
+        mode = "bad_shape"
+        with pytest.raises(SteamAPIUnavailable):
+            await client.lookup_player("76561198000000001")
+    finally:
+        await client.aclose()

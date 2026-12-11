@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from .models import (
@@ -103,7 +103,9 @@ class SteamInfoState:
 
 
 def format_play_changes(
-    changes: Sequence[PlayChange], *, now: float | None = None
+    changes: Sequence[PlayChange],
+    *,
+    now: float | None = None,
 ) -> str:
     """将游玩状态变化条目格式化为多行中文播报文本。"""
     current_ts = time.time() if now is None else now
@@ -131,7 +133,6 @@ def format_play_changes(
 async def build_friend_status_items(
     players: Sequence[PlayerSummary],
     client: SteamAPIClient,
-    nicknames: Mapping[str, str | None],
 ) -> list[FriendStatusItem]:
     """并发拉取玩家头像、头像框与游戏图标，组装好友状态卡片行数据。"""
 
@@ -148,8 +149,6 @@ async def build_friend_status_items(
             avatar, avatar_frame = await asyncio.gather(avatar_task, frame_task)
             game_icon = None
 
-        raw_nickname = nicknames.get(player.steam_id)
-        cleaned_nickname = raw_nickname.strip() if raw_nickname else None
         return FriendStatusItem(
             steam_id=player.steam_id,
             avatar=avatar,
@@ -158,7 +157,6 @@ async def build_friend_status_items(
                 player.persona_state, player.game_name, player.last_logoff
             ),
             personastate=player.persona_state,
-            nickname=cleaned_nickname or None,
             avatar_frame=avatar_frame,
             game_icon=game_icon,
             game_name=player.game_name,
@@ -170,7 +168,6 @@ async def build_friend_status_items(
 async def build_start_gaming_items(
     changes: Sequence[PlayChange],
     client: SteamAPIClient,
-    nicknames: Mapping[str, str | None],
 ) -> list[StartGamingItem]:
     """并发拉取开玩玩家头像，组装开始游戏通知卡片条目。"""
     started = [change for change in changes if change.kind == "start"]
@@ -184,7 +181,6 @@ async def build_start_gaming_items(
             avatar=avatar,
             friend_name=player.persona_name,
             game_name=player.game_name or "",
-            nickname=nicknames.get(player.steam_id),
         )
 
     return list(await asyncio.gather(*(_build_one(change) for change in started)))

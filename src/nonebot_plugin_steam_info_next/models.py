@@ -9,11 +9,10 @@ import msgspec
 
 
 class BindRecord(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True):
-    """单个场景内一条用户与 Steam ID 的绑定记录。"""
+    """单个场景内一条 Steam 账号绑定记录；user_ref 为 None 表示独立监听号。"""
 
-    user_ref: str
     steam_id: str
-    nickname: str | None = None
+    user_ref: str | None = None
 
 
 class SceneConfig(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True):
@@ -104,7 +103,6 @@ class FriendStatusItem:
     name: str
     status: str
     personastate: int
-    nickname: str | None = None
     avatar_frame: bytes | None = None
     game_icon: bytes | None = None
     game_name: str | None = None
@@ -117,4 +115,3 @@ class StartGamingItem:
     avatar: bytes
     friend_name: str
     game_name: str
-    nickname: str | None = None

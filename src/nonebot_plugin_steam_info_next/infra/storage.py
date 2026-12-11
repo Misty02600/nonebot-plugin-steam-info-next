@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal
 
 import msgspec
 from nonebot_plugin_uniref import SceneKind, SceneRef, UserRef, decode_ref, encode_ref
@@ -11,6 +12,9 @@ from nonebot_plugin_uniref import SceneKind, SceneRef, UserRef, decode_ref, enco
 from ..models import BindRecord, SceneConfig, SceneDataStore
 
 DEFAULT_AVATAR_PATH = Path(__file__).parent / "assets" / "icons" / "unknown_avatar.jpg"
+
+BindResult = Literal["bound", "updated", "claimed", "occupied"]
+WatchResult = Literal["added", "exists", "occupied"]
 
 
 class SceneStore:
@@ -56,16 +60,26 @@ class SceneStore:
                 ):
                     raise ValueError("无效的群/文字场景引用")
                 users: set[str] = set()
+                steam_ids: set[str] = set()
                 for record in config.binds:
-                    if not isinstance(decode_ref(record.user_ref), UserRef):
-                        raise ValueError("无效的用户引用")
-                    if record.user_ref in users:
-                        raise ValueError("同一场景存在重复用户绑定")
-                    users.add(record.user_ref)
+                    if not record.steam_id:
+                        raise ValueError(f"场景 {key} 存在空的 Steam ID")
+                    if record.steam_id in steam_ids:
+                        raise ValueError(
+                            f"场景 {key} 存在重复 Steam ID：{record.steam_id}"
+                        )
+                    steam_ids.add(record.steam_id)
+
+                    if record.user_ref is not None:
+                        if not isinstance(decode_ref(record.user_ref), UserRef):
+                            raise ValueError("无效的用户引用")
+                        if record.user_ref in users:
+                            raise ValueError(f"场景 {key} 存在重复用户绑定")
+                        users.add(record.user_ref)
             return data
         except (ValueError, TypeError, msgspec.DecodeError) as exc:
             raise ValueError(
-                f"Steam 配置格式无效或尚未转换：{self._path}；请先备份并离线转换，原文件未修改"
+                f"Steam 配置格式无效或尚未转换：{self._path}（{exc}）；请先备份并离线转换，原文件未修改"
             ) from exc
 
     def save(self) -> None:
@@ -80,56 +94,91 @@ class SceneStore:
             raise ValueError("仅支持群和文字场景")
         return self.data.scenes.setdefault(encode_ref(scene), SceneConfig())
 
-    def bind(self, scene: SceneRef, user: UserRef, steam_id: str) -> bool:
-        """设置场景内的唯一用户绑定，更新时保留已有昵称。
+    def bind(self, scene: SceneRef, user: UserRef, steam_id: str) -> BindResult:
+        """绑定或更新场景内用户的唯一个人主号，支持自动认领无主监听号。
 
         Returns:
-            是否更新了已有绑定（False 表示新增）。
+            ``bound`` 新增绑定；``updated`` 更新已有主号；``claimed`` 认领原监听号；
+            ``occupied`` 目标 Steam ID 已被场景内其他成员绑定（未修改数据）。
         """
-        record = self.get_bind(scene, user)
-        existing = record is not None
-        if record is None:
-            self._get_or_create(scene).binds.append(
-                BindRecord(user_ref=encode_ref(user), steam_id=steam_id)
-            )
-        else:
-            record.steam_id = steam_id
-        self.save()
-        return existing
+        config = self._get_or_create(scene)
+        user_key = encode_ref(user)
 
-    def set_nickname(self, scene: SceneRef, user: UserRef, nickname: str) -> bool:
-        """更新场景内用户的展示昵称。
+        by_steam = next((r for r in config.binds if r.steam_id == steam_id), None)
+        if by_steam is not None and by_steam.user_ref not in (None, user_key):
+            return "occupied"
 
-        Returns:
-            是否找到对应绑定并完成更新。
-        """
-        record = self.get_bind(scene, user)
-        if record is None:
-            return False
-        record.nickname = nickname
-        self.save()
-        return True
-
-    def remove_bind(self, scene: SceneRef, user: UserRef) -> None:
-        config = self.data.scenes.get(encode_ref(scene))
-        if config:
-            config.binds = [r for r in config.binds if r.user_ref != encode_ref(user)]
+        own = next((r for r in config.binds if r.user_ref == user_key), None)
+        if by_steam is not None and by_steam.user_ref is None:
+            if own is not None and own is not by_steam:
+                config.binds.remove(own)
+            by_steam.user_ref = user_key
             self.save()
+            return "claimed"
+
+        if own is not None:
+            own.steam_id = steam_id
+            self.save()
+            return "updated"
+
+        config.binds.append(BindRecord(steam_id=steam_id, user_ref=user_key))
+        self.save()
+        return "bound"
+
+    def add_watch(self, scene: SceneRef, steam_id: str) -> WatchResult:
+        """向场景追加独立监听号（user_ref=None）。
+
+        Returns:
+            ``added`` 新增监听号；``exists`` 无主监听号已存在；
+            ``occupied`` 已被群成员绑定。
+        """
+        config = self._get_or_create(scene)
+        existing = next((r for r in config.binds if r.steam_id == steam_id), None)
+        if existing is not None:
+            return "occupied" if existing.user_ref is not None else "exists"
+
+        config.binds.append(BindRecord(steam_id=steam_id, user_ref=None))
+        self.save()
+        return "added"
+
+    def remove_bind(self, scene: SceneRef, user: UserRef) -> BindRecord | None:
+        """按用户引用移除其在场景内的个人主号绑定，返回被移除的记录。"""
+        config = self.data.scenes.get(encode_ref(scene))
+        if config is None:
+            return None
+        user_key = encode_ref(user)
+        target = next((r for r in config.binds if r.user_ref == user_key), None)
+        if target is None:
+            return None
+        config.binds.remove(target)
+        self.save()
+        return target
+
+    def remove_bind_by_steam_id(
+        self, scene: SceneRef, steam_id: str
+    ) -> BindRecord | None:
+        """按 Steam ID 移除场景内任意绑定（含独立监听号与退群用户残留），返回被移除的记录。"""
+        config = self.data.scenes.get(encode_ref(scene))
+        if config is None:
+            return None
+        target = next((r for r in config.binds if r.steam_id == steam_id), None)
+        if target is None:
+            return None
+        config.binds.remove(target)
+        self.save()
+        return target
 
     def get_bind(self, scene: SceneRef, user: UserRef) -> BindRecord | None:
         config = self.data.scenes.get(encode_ref(scene))
-        if config:
-            return next(
-                (r for r in config.binds if r.user_ref == encode_ref(user)), None
-            )
-        return None
-
-    def get_nicknames(self, scene: SceneRef) -> dict[str, str | None]:
-        """返回指定场景内 Steam ID 到群展示昵称的映射。"""
-        config = self.data.scenes.get(encode_ref(scene))
         if config is None:
-            return {}
-        return {r.steam_id: r.nickname for r in config.binds}
+            return None
+        user_key = encode_ref(user)
+        return next((r for r in config.binds if r.user_ref == user_key), None)
+
+    def get_binds(self, scene: SceneRef) -> list[BindRecord]:
+        """返回指定场景内的全部绑定记录列表。"""
+        config = self.data.scenes.get(encode_ref(scene))
+        return list(config.binds) if config else []
 
     def get_all_steam_ids(self, scene: SceneRef) -> list[str]:
         config = self.data.scenes.get(encode_ref(scene))

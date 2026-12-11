@@ -37,6 +37,9 @@ def test_steam_id_and_friend_code_conversion() -> None:
     assert parse_steam_id("12345") == str(12345 + STEAM_ID_OFFSET)
     assert parse_steam_id(" 76561198000000001 ") == "76561198000000001"
     assert parse_steam_id("0") is None
+    assert parse_steam_id(str(1 << 32)) is None
+    assert parse_steam_id(str(STEAM_ID_OFFSET)) is None
+    assert parse_steam_id("999999999999999999999") is None
     assert parse_steam_id("not-a-number") is None
     assert parse_steam_id("²") is None
     assert parse_steam_id("７６５６１１９８００００００００１") is None
@@ -71,7 +74,7 @@ def test_steam_info_state_tracks_start_change_stop_and_retains_active() -> None:
 
     diff_start = state.compare(before, playing)
     assert [entry.kind for entry in diff_start] == ["start"]
-    assert "开始玩 Elden Ring" in format_play_changes(diff_start, now=1300)
+    assert "Alice 开始玩 Elden Ring" in format_play_changes(diff_start, now=1300)
 
     # 持续游玩同一游戏时保持原有开始时间戳
     state.update([_summary("1", "Alice", game="Elden Ring")], now=1600)
@@ -114,11 +117,8 @@ async def test_build_friend_status_items_fetches_assets_and_maps_status() -> Non
     items = await build_friend_status_items(
         players,
         fake_client,  # type: ignore[arg-type]
-        {"1": " 阿丽 ", "2": "  "},
     )
     assert [item.status for item in items] == ["Hades II", "离开", "离线"]
-    assert items[0].nickname == "阿丽"
     assert items[0].game_icon == b"icon"
-    assert items[1].nickname is None
     assert items[1].game_icon is None
     fake_client.fetch_game_icon.assert_awaited_once_with("1145350")
