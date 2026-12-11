@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -21,6 +22,27 @@ def _summary(steam_id: str, name: str):
         avatar_hash="hash",
         persona_state=1,
     )
+
+
+def _all_matchers():
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+
+    return [
+        m.steam_cmd,
+        m.steam_help_cmd,
+        m.steam_bind_cmd,
+        m.steam_add_cmd,
+        m.steam_unbind_cmd,
+        m.steam_list_cmd,
+        m.steam_check_cmd,
+        m.steam_info_cmd,
+        m.steam_ignore_cmd,
+        m.steam_ignore_add_cmd,
+        m.steam_ignore_del_cmd,
+        m.steam_enable_cmd,
+        m.steam_disable_cmd,
+        m.steam_update_cmd,
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -47,13 +69,74 @@ def _expect_group_session(ctx, group_id: int, user_id: int) -> None:
     )
 
 
-async def test_bind_watch_claim_and_unbind_commands(
+async def test_legacy_commands_and_chinese_aliases_do_not_trigger(app: App) -> None:
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+
+    legacy_inputs = [
+        "steambind 12345",
+        "steamadd 12345",
+        "steamunbind",
+        "steamlist",
+        "steamcheck",
+        "steaminfo",
+        "steamenable",
+        "steamdisable",
+        "steamupdate 开黑群",
+        "steamignore",
+        "steamhelp",
+        "绑定steam 12345",
+        "查steam",
+        "查看steam",
+        "steam忽略",
+        "steam帮助",
+    ]
+    async with app.test_matcher(_all_matchers()) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        for text in legacy_inputs:
+            event = fake_group_message_event_v11(
+                message=Message(text), group_id=1001, user_id=42
+            )
+            ctx.receive_event(bot, event)
+            ctx.should_not_pass_rule(m.steam_cmd)
+
+
+async def test_steam_bare_and_help_commands(app: App) -> None:
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+    from nonebot_plugin_steam_info_next.bot.handlers import query as query_mod
+
+    async with app.test_matcher(_all_matchers()) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        bare_group = fake_group_message_event_v11(
+            message=Message("steam"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, bare_group)
+        ctx.should_call_send(bare_group, Message(query_mod.HELP_TEXT), result=None)
+        ctx.should_finished(m.steam_help_cmd)
+
+        help_group = fake_group_message_event_v11(
+            message=Message("steam help"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, help_group)
+        ctx.should_call_send(help_group, Message(query_mod.HELP_TEXT), result=None)
+        ctx.should_finished(m.steam_help_cmd)
+
+        help_private = fake_private_message_event_v11(message=Message("steam help"))
+        ctx.receive_event(bot, help_private)
+        ctx.should_call_send(help_private, Message(query_mod.HELP_TEXT), result=None)
+        ctx.should_finished(m.steam_help_cmd)
+
+
+async def test_bind_add_and_unbind_commands(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store
 ) -> None:
     from nonebot_plugin_uniref import SceneKind
 
     from nonebot_plugin_steam_info_next.bot import runtime
     from nonebot_plugin_steam_info_next.bot.handlers import bind as bind_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
     from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIUnavailable
 
     async def fake_lookup(steam_id: str):
@@ -71,34 +154,54 @@ async def test_bind_watch_claim_and_unbind_commands(
         {SceneKind.GROUP: {"9999"}},
     )
 
-    async with app.test_matcher(bind_mod.bind) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_bind_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
 
+        # 缺少必填参数不触发
+        missing_arg = fake_group_message_event_v11(
+            message=Message("steam bind"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, missing_arg)
+        ctx.should_not_pass_rule(m.steam_cmd)
+
         private_event = fake_private_message_event_v11(
-            message=Message("steambind 12345")
+            message=Message("steam bind 12345")
         )
         ctx.receive_event(bot, private_event)
         ctx.should_call_send(
             private_event, Message("暂不支持在私聊中使用该命令"), result=None
         )
-        ctx.should_finished(bind_mod.bind)
+        ctx.should_finished(m.steam_bind_cmd)
 
-        group_event = fake_group_message_event_v11(
-            message=Message("steambind 12345"), group_id=1001, user_id=42
+        invalid_event = fake_group_message_event_v11(
+            message=Message("steam bind not_a_number"), group_id=1001, user_id=42
         )
-        ctx.receive_event(bot, group_event)
+        ctx.receive_event(bot, invalid_event)
         _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(
-            group_event,
-            Message("已绑定你的 Steam ID 为 Alice（76561197960278073）"),
+            invalid_event,
+            Message(
+                "请输入正确的 SteamID 或好友代码，格式：steam bind <SteamID|好友代码>"
+            ),
             result=None,
         )
-        ctx.should_finished(bind_mod.bind)
+        ctx.should_finished(m.steam_bind_cmd)
+
+        group_event = fake_group_message_event_v11(
+            message=Message("steam bind 12345"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, group_event)
+        ctx.should_call_send(
+            group_event,
+            Message("已绑定你的 SteamID 为 Alice（76561197960278073）"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_bind_cmd)
 
         # 查无此人拦截
         missing_event = fake_group_message_event_v11(
-            message=Message("steambind 54321"), group_id=1001, user_id=43
+            message=Message("steam bind 54321"), group_id=1001, user_id=43
         )
         ctx.receive_event(bot, missing_event)
         _expect_group_session(ctx, 1001, 43)
@@ -107,11 +210,11 @@ async def test_bind_watch_claim_and_unbind_commands(
             Message("未找到该 Steam 账号，请检查输入"),
             result=None,
         )
-        ctx.should_finished(bind_mod.bind)
+        ctx.should_finished(m.steam_bind_cmd)
 
-        # 已被他人绑定的 Steam ID 拒绝抢占
+        # 已被他人绑定的 SteamID 拒绝抢占
         occupied_event = fake_group_message_event_v11(
-            message=Message("steambind 12345"), group_id=1001, user_id=43
+            message=Message("steam bind 12345"), group_id=1001, user_id=43
         )
         ctx.receive_event(bot, occupied_event)
         ctx.should_call_send(
@@ -119,7 +222,7 @@ async def test_bind_watch_claim_and_unbind_commands(
             Message("该 Steam 账号已被其他成员绑定"),
             result=None,
         )
-        ctx.should_finished(bind_mod.bind)
+        ctx.should_finished(m.steam_bind_cmd)
 
     known_groups = runtime.get_availability().snapshots["OneBot V11"][SceneKind.GROUP]
     assert known_groups is not None
@@ -127,22 +230,22 @@ async def test_bind_watch_claim_and_unbind_commands(
 
     # 管理员追加监听号（含 API 不可用降级保存）
     fake_client.lookup_player.side_effect = SteamAPIUnavailable("down")
-    async with app.test_matcher(bind_mod.add_watch) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_add_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
 
         member_add = fake_group_message_event_v11(
-            message=Message("steamadd 23456"),
+            message=Message("steam add 23456"),
             group_id=1001,
             user_id=42,
             sender={"user_id": 42, "nickname": "member", "role": "member"},
         )
         ctx.receive_event(bot, member_add)
         ctx.should_call_send(member_add, Message("仅管理员可以使用该命令"), result=None)
-        ctx.should_finished(bind_mod.add_watch)
+        ctx.should_finished(m.steam_add_cmd)
 
         admin_add = fake_group_message_event_v11(
-            message=Message("steamadd 23456"),
+            message=Message("steam add 23456"),
             group_id=1001,
             user_id=99,
             sender={"user_id": 99, "nickname": "admin", "role": "admin"},
@@ -156,15 +259,15 @@ async def test_bind_watch_claim_and_unbind_commands(
             ),
             result=None,
         )
-        ctx.should_finished(bind_mod.add_watch)
+        ctx.should_finished(m.steam_add_cmd)
 
-    # 非管理员带参解绑被拦截；管理员可按好友代码清理监听号、按 @ 解绑成员
-    async with app.test_matcher(bind_mod.unbind) as ctx:
+    # 非管理员带参解绑被拦截；管理员可按好友代码清理监听号、按 @ 解绑成员；成员可无参自解绑
+    async with app.test_matcher([m.steam_cmd, m.steam_unbind_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
 
         member_unbind_other = fake_group_message_event_v11(
-            message=Message("steamunbind 23456"),
+            message=Message("steam unbind 23456"),
             group_id=1001,
             user_id=42,
             sender={"user_id": 42, "nickname": "member", "role": "member"},
@@ -175,10 +278,10 @@ async def test_bind_watch_claim_and_unbind_commands(
             Message("仅管理员可以解绑其他账号"),
             result=None,
         )
-        ctx.should_finished(bind_mod.unbind)
+        ctx.should_finished(m.steam_unbind_cmd)
 
         admin_unbind_id = fake_group_message_event_v11(
-            message=Message("steamunbind 23456"),
+            message=Message("steam unbind 23456"),
             group_id=1001,
             user_id=99,
             sender={"user_id": 99, "nickname": "admin", "role": "admin"},
@@ -186,14 +289,14 @@ async def test_bind_watch_claim_and_unbind_commands(
         ctx.receive_event(bot, admin_unbind_id)
         ctx.should_call_send(
             admin_unbind_id,
-            Message("已解绑 Steam ID：76561197960289184"),
+            Message("已解绑 SteamID：76561197960289184"),
             result=None,
         )
-        ctx.should_finished(bind_mod.unbind)
+        ctx.should_finished(m.steam_unbind_cmd)
 
         admin_unbind_at = fake_group_message_event_v11(
             message=Message(
-                [MessageSegment.text("steamunbind "), MessageSegment.at(42)]
+                [MessageSegment.text("steam unbind "), MessageSegment.at(42)]
             ),
             group_id=1001,
             user_id=99,
@@ -202,99 +305,131 @@ async def test_bind_watch_claim_and_unbind_commands(
         ctx.receive_event(bot, admin_unbind_at)
         ctx.should_call_send(
             admin_unbind_at,
-            Message("已解绑该用户的 Steam ID"),
+            Message("已解绑该用户的 SteamID"),
             result=None,
         )
-        ctx.should_finished(bind_mod.unbind)
+        ctx.should_finished(m.steam_unbind_cmd)
 
-
-async def test_disable_command_enforces_admin_permission(
-    app: App, monkeypatch: pytest.MonkeyPatch, scene_store
-) -> None:
-    from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
-
-    monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
-
-    async with app.test_matcher(manage_mod.disable) as ctx:
-        adapter = nonebot.get_adapter(Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter)
-
-        member_event = fake_group_message_event_v11(
-            message=Message("steamdisable"),
+        member_unbind_self = fake_group_message_event_v11(
+            message=Message("steam unbind"),
             group_id=1001,
             user_id=42,
             sender={"user_id": 42, "nickname": "member", "role": "member"},
         )
-        ctx.receive_event(bot, member_event)
+        ctx.receive_event(bot, member_unbind_self)
+        ctx.should_call_send(member_unbind_self, Message("未绑定 SteamID"), result=None)
+        ctx.should_finished(m.steam_unbind_cmd)
+
+
+async def test_enable_and_disable_commands_enforce_admin_permission(
+    app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
+) -> None:
+    from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+
+    monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
+
+    async with app.test_matcher(
+        [m.steam_cmd, m.steam_enable_cmd, m.steam_disable_cmd]
+    ) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        member_disable = fake_group_message_event_v11(
+            message=Message("steam disable"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, member_disable)
         _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(
-            member_event, Message("仅管理员可以使用该命令"), result=None
+            member_disable, Message("仅管理员可以使用该命令"), result=None
         )
-        ctx.should_finished(manage_mod.disable)
+        ctx.should_finished(m.steam_disable_cmd)
 
-        admin_event = fake_group_message_event_v11(
-            message=Message("steamdisable"),
+        admin_disable = fake_group_message_event_v11(
+            message=Message("steam disable"),
             group_id=1001,
             user_id=99,
             sender={"user_id": 99, "nickname": "admin", "role": "admin"},
         )
-        ctx.receive_event(bot, admin_event)
+        ctx.receive_event(bot, admin_disable)
         _expect_group_session(ctx, 1001, 99)
-        ctx.should_call_send(admin_event, Message("已禁用 Steam 播报"), result=None)
-        ctx.should_finished(manage_mod.disable)
+        ctx.should_call_send(admin_disable, Message("已禁用 Steam 播报"), result=None)
+        ctx.should_finished(m.steam_disable_cmd)
+
+        member_enable = fake_group_message_event_v11(
+            message=Message("steam enable"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, member_enable)
+        ctx.should_call_send(
+            member_enable, Message("仅管理员可以使用该命令"), result=None
+        )
+        ctx.should_finished(m.steam_enable_cmd)
+
+        admin_enable = fake_group_message_event_v11(
+            message=Message("steam enable"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_enable)
+        ctx.should_call_send(admin_enable, Message("已启用 Steam 播报"), result=None)
+        ctx.should_finished(m.steam_enable_cmd)
+
+    assert scene_store.is_disabled(identities.qq) is False
 
 
-async def test_help_list_check_and_info_commands(
+async def test_list_check_and_info_commands(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
 ) -> None:
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
     from nonebot_plugin_steam_info_next.bot.handlers import query as query_mod
     from nonebot_plugin_steam_info_next.models import PlayerProfile
 
     monkeypatch.setattr(query_mod, "get_store", lambda: scene_store)
 
-    async with app.test_matcher(query_mod.help_cmd) as ctx:
-        adapter = nonebot.get_adapter(Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter)
-        event = fake_group_message_event_v11(message=Message("steamhelp"))
-        ctx.receive_event(bot, event)
-        ctx.should_call_send(event, Message(query_mod.HELP_TEXT), result=None)
-        ctx.should_finished(query_mod.help_cmd)
-
-    async with app.test_matcher(query_mod.check) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_check_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
 
-        # 带多余参数时不触发 steamcheck
+        # 带多余参数时不触发 steam check
         extra_event = fake_group_message_event_v11(
-            message=Message("steamcheck extra"), group_id=1001, user_id=42
+            message=Message("steam check extra"), group_id=1001, user_id=42
         )
         ctx.receive_event(bot, extra_event)
-        ctx.should_not_pass_rule(query_mod.check)
+        ctx.should_not_pass_rule(m.steam_cmd)
 
         event = fake_group_message_event_v11(
-            message=Message("steamcheck"), group_id=1001, user_id=42
+            message=Message("steam check"), group_id=1001, user_id=42
         )
         ctx.receive_event(bot, event)
         _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(
             event,
-            Message("当前场景还没有绑定 Steam 账号，请先使用 steambind 进行绑定"),
+            Message(
+                "当前场景还没有绑定 Steam 账号，请先使用 steam bind <SteamID|好友代码> 绑定"
+            ),
             result=None,
         )
-        ctx.should_finished(query_mod.check)
+        ctx.should_finished(m.steam_check_cmd)
 
     # 空列表提示
-    async with app.test_matcher(query_mod.list_binds) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_list_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
         event = fake_group_message_event_v11(
-            message=Message("steamlist"), group_id=1001, user_id=42
+            message=Message("steam list"), group_id=1001, user_id=42
         )
         ctx.receive_event(bot, event)
-        ctx.should_call_send(event, Message("当前还没有绑定Steam账号"), result=None)
-        ctx.should_finished(query_mod.list_binds)
+        ctx.should_call_send(event, Message("当前还没有绑定 Steam 账号"), result=None)
+        ctx.should_finished(m.steam_list_cmd)
 
-    # 测试 steamlist（部分返回时按条降级，且标出监听号）与 steaminfo @某人
+    # 测试 steam list（部分返回时按条降级，且标出监听号）与 steam info @用户
     scene_store.bind(identities.qq, identities.user2, "76561197960278073")
     scene_store.add_watch(identities.qq, "76561197960289184")
     fake_client = AsyncMock()
@@ -311,11 +446,11 @@ async def test_help_list_check_and_info_commands(
     monkeypatch.setattr(query_mod, "get_steam_client", lambda: fake_client)
     monkeypatch.setattr(query_mod, "get_renderer", lambda: fake_renderer)
 
-    async with app.test_matcher(query_mod.list_binds) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_list_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
         event = fake_group_message_event_v11(
-            message=Message("steamlist"), group_id=1001, user_id=42
+            message=Message("steam list"), group_id=1001, user_id=42
         )
         ctx.receive_event(bot, event)
         expected = (
@@ -323,13 +458,27 @@ async def test_help_list_check_and_info_commands(
             "- 未知玩家 [监听] | 好友代码 23456 | ID 76561197960289184"
         )
         ctx.should_call_send(event, Message(expected), result=None)
-        ctx.should_finished(query_mod.list_binds)
+        ctx.should_finished(m.steam_list_cmd)
 
-    async with app.test_matcher(query_mod.info) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_info_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        unbound_self = fake_group_message_event_v11(
+            message=Message("steam info"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, unbound_self)
+        ctx.should_call_send(
+            unbound_self,
+            Message("未绑定 SteamID，请先使用 steam bind <SteamID|好友代码> 绑定"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_info_cmd)
+
         event = fake_group_message_event_v11(
-            message=Message([MessageSegment.text("steaminfo "), MessageSegment.at(43)]),
+            message=Message(
+                [MessageSegment.text("steam info "), MessageSegment.at(43)]
+            ),
             group_id=1001,
             user_id=42,
         )
@@ -337,7 +486,7 @@ async def test_help_list_check_and_info_commands(
         ctx.should_call_send(
             event, Message(MessageSegment.image(b"\x89PNGfake")), result=None
         )
-        ctx.should_finished(query_mod.info)
+        ctx.should_finished(m.steam_info_cmd)
     fake_client.get_player_profile.assert_awaited_once_with("76561197960278073")
 
 
@@ -345,6 +494,7 @@ async def test_update_scene_info_parses_mixed_name_and_image(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
 ) -> None:
     from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
 
     monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
     fake_client = AsyncMock()
@@ -354,20 +504,26 @@ async def test_update_scene_info_parses_mixed_name_and_image(
         lambda: fake_client,
     )
 
-    update_message = Message(
+    name_then_image = Message(
         [
-            MessageSegment.text("steamupdate "),
-            MessageSegment.image("https://example.com/group.png"),
+            MessageSegment.text("steam update 开黑群 "),
+            MessageSegment.image("https://example.com/group1.png"),
+        ]
+    )
+    image_then_name = Message(
+        [
+            MessageSegment.text("steam update "),
+            MessageSegment.image("https://example.com/group2.png"),
             MessageSegment.text(" 开黑小分队"),
         ]
     )
 
-    async with app.test_matcher(manage_mod.update_scene_info) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_update_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
 
         member_event = fake_group_message_event_v11(
-            message=update_message,
+            message=name_then_image,
             group_id=1001,
             user_id=42,
             sender={"user_id": 42, "nickname": "member", "role": "member"},
@@ -377,24 +533,55 @@ async def test_update_scene_info_parses_mixed_name_and_image(
         ctx.should_call_send(
             member_event, Message("仅管理员可以使用该命令"), result=None
         )
-        ctx.should_finished(manage_mod.update_scene_info)
+        ctx.should_finished(m.steam_update_cmd)
 
-        admin_event = fake_group_message_event_v11(
-            message=update_message,
+        admin_name_first = fake_group_message_event_v11(
+            message=name_then_image,
             group_id=1001,
             user_id=99,
             sender={"user_id": 99, "nickname": "admin", "role": "admin"},
         )
-        ctx.receive_event(bot, admin_event)
+        ctx.receive_event(bot, admin_name_first)
         _expect_group_session(ctx, 1001, 99)
-        ctx.should_call_send(admin_event, Message("更新成功"), result=None)
-        ctx.should_finished(manage_mod.update_scene_info)
+        ctx.should_call_send(admin_name_first, Message("更新成功"), result=None)
+        ctx.should_finished(m.steam_update_cmd)
+
+    assert scene_store.get_info(identities.qq) == (
+        b"\x89PNG-group-avatar",
+        "开黑群",
+    )
+
+    async with app.test_matcher([m.steam_cmd, m.steam_update_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        admin_image_first = fake_group_message_event_v11(
+            message=image_then_name,
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_image_first)
+        ctx.should_call_send(admin_image_first, Message("更新成功"), result=None)
+        ctx.should_finished(m.steam_update_cmd)
+
+        admin_missing_image = fake_group_message_event_v11(
+            message=Message("steam update 仅名称无图"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_missing_image)
+        ctx.should_call_send(
+            admin_missing_image, Message("消息中应包含图片和名称"), result=None
+        )
+        ctx.should_finished(m.steam_update_cmd)
 
     assert scene_store.get_info(identities.qq) == (
         b"\x89PNG-group-avatar",
         "开黑小分队",
     )
-    fake_client.download_bytes.assert_awaited_once_with("https://example.com/group.png")
+    assert fake_client.download_bytes.await_count == 2
 
 
 @pytest.mark.parametrize(
@@ -408,6 +595,7 @@ async def test_update_scene_info_handles_image_download_failure(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, error: Exception
 ) -> None:
     from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
 
     monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
     fake_client = AsyncMock()
@@ -417,13 +605,13 @@ async def test_update_scene_info_handles_image_download_failure(
         lambda: fake_client,
     )
 
-    async with app.test_matcher(manage_mod.update_scene_info) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_update_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
         admin_event = fake_group_message_event_v11(
             message=Message(
                 [
-                    MessageSegment.text("steamupdate "),
+                    MessageSegment.text("steam update "),
                     MessageSegment.image("https://example.com/expired.png"),
                     MessageSegment.text(" 开黑小分队"),
                 ]
@@ -437,4 +625,197 @@ async def test_update_scene_info_handles_image_download_failure(
         ctx.should_call_send(
             admin_event, Message("获取图片失败，请重新发送图片重试"), result=None
         )
-        ctx.should_finished(manage_mod.update_scene_info)
+        ctx.should_finished(m.steam_update_cmd)
+
+
+async def test_ignore_games_command_view_add_del_and_permissions(
+    app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
+) -> None:
+    from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+    from nonebot_plugin_steam_info_next.config import Config
+
+    cfg = SimpleNamespace(
+        steam_default_ignored_games=list(Config().steam_default_ignored_games)
+    )
+    monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(manage_mod, "get_config", lambda: cfg)
+
+    # 全量 matcher 同时挂载，确保 steam ignore add/del 不会双重触发 steam ignore 查看
+    async with app.test_matcher(_all_matchers()) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        # 普通群员可查看默认忽略列表
+        member_view = fake_group_message_event_v11(
+            message=Message("steam ignore"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, member_view)
+        _expect_group_session(ctx, 1001, 42)
+        ctx.should_call_send(
+            member_view,
+            Message("默认忽略：Wallpaper Engine、Lossless Scaling、Soundpad、Blender"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_ignore_cmd)
+
+        # 非管理员添加/删除均受 AdminGuard 拦截，且不触发查看列表
+        member_add = fake_group_message_event_v11(
+            message=Message("steam ignore add Wallpaper Engine"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, member_add)
+        ctx.should_call_send(member_add, Message("仅管理员可以使用该命令"), result=None)
+        ctx.should_finished(m.steam_ignore_add_cmd)
+
+        member_del = fake_group_message_event_v11(
+            message=Message("steam ignore del Wallpaper Engine"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, member_del)
+        ctx.should_call_send(member_del, Message("仅管理员可以使用该命令"), result=None)
+        ctx.should_finished(m.steam_ignore_del_cmd)
+
+        # 未知子命令、多子命令拼接、缺少必填参数均不触发
+        for invalid in ("steam ignore list", "steam ignore foo", "steam ignore add"):
+            bad_event = fake_group_message_event_v11(
+                message=Message(invalid),
+                group_id=1001,
+                user_id=99,
+                sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+            )
+            ctx.receive_event(bot, bad_event)
+            ctx.should_not_pass_rule(m.steam_cmd)
+
+        # 管理员添加带空格的游戏名，且仅回复一次（不触发 steam_ignore_cmd）
+        admin_add_spaced = fake_group_message_event_v11(
+            message=Message("steam ignore add Counter-Strike 2"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_add_spaced)
+        _expect_group_session(ctx, 1001, 99)
+        ctx.should_call_send(
+            admin_add_spaced, Message("已忽略游戏：Counter-Strike 2"), result=None
+        )
+        ctx.should_finished(m.steam_ignore_add_cmd)
+
+        # 重复添加（忽略大小写）
+        admin_add_dup = fake_group_message_event_v11(
+            message=Message("steam ignore add counter-strike 2"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_add_dup)
+        ctx.should_call_send(
+            admin_add_dup, Message("该游戏已在忽略列表中"), result=None
+        )
+        ctx.should_finished(m.steam_ignore_add_cmd)
+
+        # 添加默认名单中的游戏（完整保留空格）
+        admin_add_default = fake_group_message_event_v11(
+            message=Message("steam ignore add Wallpaper Engine"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_add_default)
+        ctx.should_call_send(
+            admin_add_default, Message("该游戏已在默认忽略列表中"), result=None
+        )
+        ctx.should_finished(m.steam_ignore_add_cmd)
+
+        # 紧随其后的普通消息不应触发任何命令
+        casual_msg = fake_group_message_event_v11(
+            message=Message("大家好"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, casual_msg)
+        ctx.should_not_pass_rule(m.steam_cmd)
+
+        # 查看同时包含默认与本群列表
+        view_both = fake_group_message_event_v11(
+            message=Message("steam ignore"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, view_both)
+        ctx.should_call_send(
+            view_both,
+            Message(
+                "默认忽略：Wallpaper Engine、Lossless Scaling、Soundpad、Blender\n"
+                "本群忽略：Counter-Strike 2"
+            ),
+            result=None,
+        )
+        ctx.should_finished(m.steam_ignore_cmd)
+
+        # 删除带空格的本群游戏（忽略大小写）
+        admin_del_spaced = fake_group_message_event_v11(
+            message=Message("steam ignore del counter-strike 2"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_del_spaced)
+        ctx.should_call_send(
+            admin_del_spaced, Message("已移除忽略游戏：Counter-Strike 2"), result=None
+        )
+        ctx.should_finished(m.steam_ignore_del_cmd)
+
+        # 删除默认名单中的游戏给出配置提示（完整保留空格）
+        admin_del_default = fake_group_message_event_v11(
+            message=Message("steam ignore del Wallpaper Engine"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_del_default)
+        ctx.should_call_send(
+            admin_del_default,
+            Message("该游戏在默认忽略列表中，请通过配置调整"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_ignore_del_cmd)
+
+        # 删除不存在的游戏
+        admin_del_missing = fake_group_message_event_v11(
+            message=Message("steam ignore del Dota 2"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_del_missing)
+        ctx.should_call_send(
+            admin_del_missing, Message("忽略列表中没有该游戏"), result=None
+        )
+        ctx.should_finished(m.steam_ignore_del_cmd)
+
+    assert scene_store.get_ignored_games(identities.qq) == []
+
+    # 默认与本群列表均为空时
+    cfg.steam_default_ignored_games = []
+    async with app.test_matcher([m.steam_cmd, m.steam_ignore_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        view_empty = fake_group_message_event_v11(
+            message=Message("steam ignore"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, view_empty)
+        ctx.should_call_send(view_empty, Message("当前没有忽略的游戏"), result=None)
+        ctx.should_finished(m.steam_ignore_cmd)

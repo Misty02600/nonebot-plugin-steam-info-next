@@ -1,0 +1,97 @@
+"""Steam Alconna 主命令与子命令 matcher 声明。"""
+
+from __future__ import annotations
+
+from arclet.alconna import Alconna, AllParam, Args, CommandMeta, Subcommand
+from nonebot.adapters import Bot, Event
+from nonebot.typing import T_State
+from nonebot_plugin_alconna import Arparma, At, CommandResult, on_alconna
+from nonebot_plugin_alconna.consts import ALCONNA_RESULT
+
+
+def _single_subcommand(state: T_State) -> bool:
+    """每次调用最多允许一个顶层子命令，防止多个同级子命令拼接误判。"""
+    command_result: CommandResult | None = state.get(ALCONNA_RESULT)
+    return command_result is not None and len(command_result.result.subcommands) <= 1
+
+
+async def _is_ignore_view(
+    _event: Event, _bot: Bot, _state: T_State, result: Arparma
+) -> bool:
+    """仅在未命中 ignore 下的嵌套子命令时放行查看。"""
+    return not result.find("ignore.add") and not result.find("ignore.del")
+
+
+steam_cmd = on_alconna(
+    Alconna(
+        "steam",
+        Subcommand("help", help_text="查看帮助说明"),
+        Subcommand(
+            "bind",
+            Args["steam_id#SteamID 或好友代码", str],
+            help_text="绑定当前群或频道的 Steam 账号",
+        ),
+        Subcommand(
+            "add",
+            Args["steam_id#SteamID 或好友代码", str],
+            help_text="添加 Steam 账号（仅管理员）",
+        ),
+        Subcommand(
+            "unbind",
+            Args["target?#@用户、SteamID 或好友代码", At | str],
+            help_text="解绑当前群或频道的 Steam 账号",
+        ),
+        Subcommand("list", help_text="列出已绑定的 Steam 账号"),
+        Subcommand("check", help_text="查看当前群或频道的 Steam 好友状态图"),
+        Subcommand(
+            "info",
+            Args["target?#@用户、SteamID 或好友代码", At | str],
+            help_text="查看 Steam 个人主页卡片",
+        ),
+        Subcommand(
+            "ignore",
+            Subcommand(
+                "add",
+                Args["game#游戏名或 AppID", AllParam],
+                help_text="添加忽略播报的游戏（仅管理员）",
+            ),
+            Subcommand(
+                "del",
+                Args["game#游戏名或 AppID", AllParam],
+                help_text="移除忽略播报的游戏（仅管理员）",
+            ),
+            help_text="查看或管理忽略播报的游戏列表",
+        ),
+        Subcommand("enable", help_text="启用当前群或频道的 Steam 播报（仅管理员）"),
+        Subcommand("disable", help_text="禁用当前群或频道的 Steam 播报（仅管理员）"),
+        Subcommand(
+            "update",
+            Args["content#状态卡顶部的展示名称与头像图片", AllParam],
+            help_text="更新状态卡顶部的场景名称与头像（仅管理员）",
+        ),
+        meta=CommandMeta(
+            description="跨平台 Steam 好友状态播报与资料卡片",
+            usage="steam <子命令>",
+            example="steam help\nsteam bind 123456789\nsteam check",
+        ),
+    ),
+    after_rule=_single_subcommand,
+    use_cmd_start=True,
+    priority=10,
+    block=False,
+    auto_send_output=True,
+)
+
+steam_help_cmd = steam_cmd.dispatch("help", or_not=True, block=True)
+steam_bind_cmd = steam_cmd.dispatch("bind", block=True)
+steam_add_cmd = steam_cmd.dispatch("add", block=True)
+steam_unbind_cmd = steam_cmd.dispatch("unbind", block=True)
+steam_list_cmd = steam_cmd.dispatch("list", block=True)
+steam_check_cmd = steam_cmd.dispatch("check", block=True)
+steam_info_cmd = steam_cmd.dispatch("info", block=True)
+steam_ignore_cmd = steam_cmd.dispatch("ignore", additional=_is_ignore_view, block=True)
+steam_ignore_add_cmd = steam_cmd.dispatch("ignore.add", block=True)
+steam_ignore_del_cmd = steam_cmd.dispatch("ignore.del", block=True)
+steam_enable_cmd = steam_cmd.dispatch("enable", block=True)
+steam_disable_cmd = steam_cmd.dispatch("disable", block=True)
+steam_update_cmd = steam_cmd.dispatch("update", block=True)

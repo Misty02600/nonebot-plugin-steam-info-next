@@ -14,7 +14,12 @@ from nonebot.adapters.onebot.v11 import Bot as QQBot
 from nonebot.exception import ActionFailed
 
 
-def _summary(steam_id: str = "steam-1", game: str | None = None):
+def _summary(
+    steam_id: str = "steam-1",
+    game: str | None = None,
+    *,
+    game_id: str | None = None,
+):
     from nonebot_plugin_steam_info_next.models import PlayerSummary
 
     return PlayerSummary(
@@ -24,14 +29,20 @@ def _summary(steam_id: str = "steam-1", game: str | None = None):
         avatar_hash="hash",
         persona_state=1,
         game_name=game,
+        game_id=game_id,
     )
 
 
-def _tracked(steam_id: str = "steam-1", game: str | None = None):
+def _tracked(
+    steam_id: str = "steam-1",
+    game: str | None = None,
+    *,
+    game_id: str | None = None,
+):
     from nonebot_plugin_steam_info_next.models import TrackedPlayer
 
     return TrackedPlayer(
-        summary=_summary(steam_id, game=game),
+        summary=_summary(steam_id, game=game, game_id=game_id),
         game_start_time=1000 if game else None,
     )
 
@@ -51,6 +62,7 @@ def _fake_interface(scenes: list[SimpleNamespace], *, error: Exception | None = 
 def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, identities):
     from nonebot_plugin_steam_info_next.bot import availability as availability_mod
     from nonebot_plugin_steam_info_next.bot import tasks
+    from nonebot_plugin_steam_info_next.config import Config
     from nonebot_plugin_steam_info_next.services import SteamInfoState
 
     qq = QQBot(nonebot.get_adapter(QQAdapter), "10001")
@@ -75,6 +87,7 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
         steam_broadcast_type="none",
         steam_broadcast_send_delay=0.0,
         steam_disable_broadcast_on_startup=False,
+        steam_default_ignored_games=list(Config().steam_default_ignored_games),
     )
     steam_client = SimpleNamespace(
         get_player_summaries=AsyncMock(return_value=[]),
@@ -496,3 +509,80 @@ async def test_run_cycle_stop_debounce_and_immediate_mode(
     immediate_text = str(r.qq_send.await_args.kwargs["message"])
     assert "Balatro" in immediate_text
     assert "不玩了" in immediate_text
+
+
+async def test_broadcast_ignored_games_default_and_per_scene_isolation(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+
+    r = task_rig
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    r.store.bind(r.refs.qq2, r.refs.user2, "steam-1")
+    # 仅在 A 群（1001）忽略 VRChat（名称）与 993090（AppID）
+    r.store.add_ignored_game(r.refs.qq, "VRChat")
+    r.store.add_ignored_game(r.refs.qq, "993090")
+
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface(
+            [
+                SimpleNamespace(id="1001", type=SceneType.GROUP),
+                SimpleNamespace(id="1002", type=SceneType.GROUP),
+            ]
+        ),
+    )
+    await r.availability.initialize(r.qq)
+
+    # 基线为空闲
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+
+    # 空闲 -> 内置默认忽略工具：两群均不播报
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Wallpaper Engine", game_id="431960")
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+
+    # 内置工具 -> 仅 A 群忽略的 VRChat：A 群不播报，B 群按开始玩 VRChat 播报
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="VRChat", game_id="438100")
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.assert_awaited_once()
+    assert r.qq_send.await_args.kwargs["group_id"] == 1002
+    assert str(r.qq_send.await_args.kwargs["message"]) == "steam-1 开始玩 VRChat 了"
+
+    # VRChat -> 正常游戏 Elden Ring：A 群按开始玩 Elden Ring 播报，B 群按切换播报
+    r.qq_send.reset_mock()
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Elden Ring", game_id="1245620")
+    ]
+    await r.tasks.run_cycle()
+    assert r.qq_send.await_count == 2
+    sent_by_group = {
+        call.kwargs["group_id"]: str(call.kwargs["message"])
+        for call in r.qq_send.await_args_list
+    }
+    assert sent_by_group[1001] == "steam-1 开始玩 Elden Ring 了"
+    assert "VRChat" in sent_by_group[1002]
+    assert "Elden Ring" in sent_by_group[1002]
+
+    # Elden Ring -> 按 AppID 忽略的应用（仅 A 群）：A 群按停玩 Elden Ring 播报，B 群按切换播报
+    r.qq_send.reset_mock()
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Custom Tool", game_id="993090")
+    ]
+    await r.tasks.run_cycle()
+    assert r.qq_send.await_count == 2
+    sent_by_group = {
+        call.kwargs["group_id"]: str(call.kwargs["message"])
+        for call in r.qq_send.await_args_list
+    }
+    assert "Elden Ring 后不玩了" in sent_by_group[1001]
+    assert "Custom Tool" not in sent_by_group[1001]
+    assert "Elden Ring" in sent_by_group[1002]
+    assert "Custom Tool" in sent_by_group[1002]

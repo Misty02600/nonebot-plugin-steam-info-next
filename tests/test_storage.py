@@ -131,3 +131,55 @@ def test_scene_store_rejects_unmigrated_legacy_files_in_dir(tmp_path: Path) -> N
     (tmp_path / "bind_data.json.migrated").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="发现旧 Steam 数据"):
         SceneStore(tmp_path / "groups.json")
+
+
+def test_scene_store_ignored_games_compat_and_crud(tmp_path: Path, identities) -> None:
+    from nonebot_plugin_uniref import encode_ref
+
+    from nonebot_plugin_steam_info_next.infra.storage import SceneStore
+
+    # 旧版 v2 文件无 ignored_games 字段时向后兼容加载
+    path = tmp_path / "groups.json"
+    scene_key = encode_ref(identities.qq)
+    path.write_bytes(
+        json.dumps(
+            {
+                "version": 2,
+                "scenes": {
+                    scene_key: {
+                        "binds": [{"steam_id": "76561198000000001"}],
+                    }
+                },
+            }
+        ).encode("utf-8")
+    )
+
+    store = SceneStore(path)
+    assert store.get_ignored_games(identities.qq) == []
+    assert store.get_ignored_games(identities.qq2) == []
+
+    # 空白清洗、大小写不敏感去重与跨群隔离
+    assert not store.add_ignored_game(identities.qq, "   ")
+    assert store.add_ignored_game(identities.qq, "  Wallpaper   Engine ")
+    assert not store.add_ignored_game(identities.qq, "wallpaper engine")
+    assert store.add_ignored_game(identities.qq, "431960")
+    assert store.get_ignored_games(identities.qq) == ["Wallpaper Engine", "431960"]
+    assert store.get_ignored_games(identities.qq2) == []
+
+    # 持久化与重载
+    reloaded = SceneStore(path)
+    assert reloaded.get_ignored_games(identities.qq) == ["Wallpaper Engine", "431960"]
+
+    # 忽略大小写移除返回原条目；不存在返回 None
+    assert (
+        reloaded.remove_ignored_game(identities.qq, "wallpaper engine")
+        == "Wallpaper Engine"
+    )
+    assert reloaded.remove_ignored_game(identities.qq, "wallpaper engine") is None
+    assert reloaded.remove_ignored_game(identities.qq2, "431960") is None
+    assert reloaded.get_ignored_games(identities.qq) == ["431960"]
+
+    # 全部移除后保存省略默认空列表
+    assert reloaded.remove_ignored_game(identities.qq, "431960") == "431960"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert "ignored_games" not in saved["scenes"][scene_key]

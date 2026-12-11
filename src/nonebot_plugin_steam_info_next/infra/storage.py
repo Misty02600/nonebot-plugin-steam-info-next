@@ -232,3 +232,39 @@ class SceneStore:
     def is_disabled(self, scene: SceneRef) -> bool:
         config = self.data.scenes.get(encode_ref(scene))
         return config.disabled if config else False
+
+    def get_ignored_games(self, scene: SceneRef) -> list[str]:
+        """返回指定场景的忽略播报游戏列表。"""
+        config = self.data.scenes.get(encode_ref(scene))
+        return list(config.ignored_games) if config else []
+
+    def add_ignored_game(self, scene: SceneRef, game: str) -> bool:
+        """向场景忽略列表追加游戏名或 AppID（规范化空白并忽略大小写去重）。"""
+        cleaned = " ".join(game.split())
+        if not cleaned:
+            return False
+        config = self._get_or_create(scene)
+        key = cleaned.casefold()
+        if any(
+            " ".join(item.split()).casefold() == key for item in config.ignored_games
+        ):
+            return False
+        config.ignored_games.append(cleaned)
+        self.save()
+        return True
+
+    def remove_ignored_game(self, scene: SceneRef, game: str) -> str | None:
+        """按名称或 AppID（忽略大小写）从场景忽略列表移除条目，返回被移除的原条目。"""
+        cleaned = " ".join(game.split())
+        if not cleaned:
+            return None
+        config = self.data.scenes.get(encode_ref(scene))
+        if config is None:
+            return None
+        key = cleaned.casefold()
+        for index, item in enumerate(config.ignored_games):
+            if " ".join(item.split()).casefold() == key:
+                removed = config.ignored_games.pop(index)
+                self.save()
+                return removed
+        return None

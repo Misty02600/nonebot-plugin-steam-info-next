@@ -21,6 +21,7 @@ STEAM_API_KEY=["你的 Steam Web API Key"]
 # STEAM_BROADCAST_TYPE=part        # all / part / none
 # STEAM_DISABLE_BROADCAST_ON_STARTUP=false
 # STEAM_STOP_CONFIRM_COUNT=2       # 停玩连续确认次数，设为 1 时立即播报
+# STEAM_DEFAULT_IGNORED_GAMES=["Wallpaper Engine", "Lossless Scaling", "Soundpad", "Blender"]
 # STEAM_FONT_REGULAR_PATH=fonts/MiSans-Regular.ttf
 # STEAM_FONT_LIGHT_PATH=fonts/MiSans-Light.ttf
 # STEAM_FONT_BOLD_PATH=fonts/MiSans-Bold.ttf
@@ -28,18 +29,19 @@ STEAM_API_KEY=["你的 Steam Web API Key"]
 
 ## 指令
 
-| 指令 | 别名 | 说明 | 权限 |
-| --- | --- | --- | --- |
-| `steambind <ID/好友代码>` | `绑定steam` | 绑定当前群/频道的 Steam 账号 | 成员 |
-| `steamadd <ID/好友代码>` | `添加steam` | 添加 Steam 账号 | 管理员 |
-| `steamunbind [@某人/ID]` | `解绑steam` | 解绑当前群/频道的 Steam 账号 | 成员 / 管理员 |
-| `steamlist` | `steam列表` | 列出已绑定的 Steam 账号 | 成员 |
-| `steamcheck` | `查看steam` / `查steam` | 渲染当前场景好友状态总览图 | 成员 |
-| `steaminfo [@某人/ID]` | `steam信息` | 渲染 Steam 个人主页卡片 | 成员 |
-| `steamenable` | `启用steam` | 启用当前场景 Steam 播报 | 管理员 |
-| `steamdisable` | `禁用steam` | 禁用当前场景 Steam 播报 | 管理员 |
-| `steamupdate <名称> <图片>` | `更新群信息` | 更新当前场景的展示名称与头像 | 管理员 |
-| `steamhelp` | `steam帮助` | 查看帮助说明 | 成员 |
+| 指令 | 说明 | 权限 |
+| --- | --- | --- |
+| `steam [help]` | 查看帮助说明 | 成员 |
+| `steam bind <SteamID\|好友代码>` | 绑定当前群或频道的 Steam 账号 | 成员 |
+| `steam add <SteamID\|好友代码>` | 添加 Steam 账号 | 管理员 |
+| `steam unbind [<@用户\|SteamID\|好友代码>]` | 解绑当前群或频道的 Steam 账号 | 成员 / 管理员 |
+| `steam list` | 列出已绑定的 Steam 账号 | 成员 |
+| `steam check` | 渲染当前场景好友状态总览图 | 成员 |
+| `steam info [<@用户\|SteamID\|好友代码>]` | 渲染 Steam 个人主页卡片 | 成员 |
+| `steam ignore [(add\|del) <游戏名\|AppID>]` | 查看或管理忽略播报的游戏列表 | 成员 / 管理员 |
+| `steam enable` | 启用当前场景 Steam 播报 | 管理员 |
+| `steam disable` | 禁用当前场景 Steam 播报 | 管理员 |
+| `steam update <名称> <图片>` | 更新状态卡顶部的场景名称与头像 | 管理员 |
 
 ## 开发与校验
 

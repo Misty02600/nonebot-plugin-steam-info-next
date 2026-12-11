@@ -213,3 +213,89 @@ async def test_build_friend_status_items_fetches_assets_and_maps_status() -> Non
     assert items[0].game_icon == b"icon"
     assert items[1].game_icon is None
     fake_client.fetch_game_icon.assert_awaited_once_with("1145350")
+
+
+def test_default_ignored_games_config_validation() -> None:
+    from nonebot_plugin_steam_info_next.config import Config
+
+    assert Config().steam_default_ignored_games == [
+        "Wallpaper Engine",
+        "Lossless Scaling",
+        "Soundpad",
+        "Blender",
+    ]
+    assert Config(steam_default_ignored_games=[]).steam_default_ignored_games == []
+    assert Config(
+        steam_default_ignored_games=["  Wallpaper Engine ", "", "   ", "431960"]
+    ).steam_default_ignored_games == ["Wallpaper Engine", "431960"]
+
+
+def test_filter_ignored_games_by_name_appid_and_transitions() -> None:
+    from nonebot_plugin_steam_info_next.models import TrackedPlayer
+    from nonebot_plugin_steam_info_next.services import (
+        SteamInfoState,
+        filter_ignored_games,
+        format_play_changes,
+    )
+
+    idle = TrackedPlayer(summary=_summary("1", "Alice", game=None), game_end_time=900)
+    tool_by_name = TrackedPlayer(
+        summary=_summary("1", "Alice", game="Wallpaper Engine", game_id="431960"),
+        game_start_time=1000,
+    )
+    tool_by_appid = TrackedPlayer(
+        summary=_summary("1", "Alice", game="Some Tool", game_id="993090"),
+        game_start_time=1100,
+        game_end_time=950,
+    )
+    normal_game = TrackedPlayer(
+        summary=_summary("1", "Alice", game="Elden Ring", game_id="1245620"),
+        game_start_time=1200,
+    )
+
+    ignored = [" wallpaper engine ", "993090"]
+
+    # 未命中原样保留，命中按名称与 AppID 均清零游戏字段并保留 game_end_time
+    filtered = filter_ignored_games([tool_by_name, tool_by_appid, normal_game], ignored)
+    assert filtered[0].summary.game_name is None
+    assert filtered[0].summary.game_id is None
+    assert filtered[0].game_start_time is None
+    assert filtered[1].summary.game_name is None
+    assert filtered[1].summary.game_id is None
+    assert filtered[1].game_end_time == 950
+    assert filtered[2] is normal_game
+
+    # 1. 空闲 <-> 黑名单工具：均不播报
+    assert (
+        SteamInfoState.compare(
+            filter_ignored_games([idle], ignored),
+            filter_ignored_games([tool_by_name], ignored),
+        )
+        == []
+    )
+    assert (
+        SteamInfoState.compare(
+            filter_ignored_games([tool_by_name], ignored),
+            filter_ignored_games([idle], ignored),
+        )
+        == []
+    )
+
+    # 2. 正常游戏 -> 黑名单工具：按停玩正常游戏播报，不误报切换
+    to_tool = SteamInfoState.compare(
+        filter_ignored_games([normal_game], ignored),
+        filter_ignored_games([tool_by_name], ignored),
+    )
+    assert [c.kind for c in to_tool] == ["stop"]
+    stop_text = format_play_changes(to_tool, now=1800)
+    assert "Elden Ring 后不玩了" in stop_text
+    assert "Wallpaper Engine" not in stop_text
+
+    # 3. 黑名单工具 -> 正常游戏：按开始玩正常游戏播报，不误报从工具切换
+    from_tool = SteamInfoState.compare(
+        filter_ignored_games([tool_by_appid], ignored),
+        filter_ignored_games([normal_game], ignored),
+    )
+    assert [c.kind for c in from_tool] == ["start"]
+    start_text = format_play_changes(from_tool, now=1800)
+    assert start_text == "Alice 开始玩 Elden Ring 了"

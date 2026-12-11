@@ -17,6 +17,7 @@ from ..models import TrackedPlayer
 from ..services import (
     build_friend_status_items,
     build_start_gaming_items,
+    filter_ignored_games,
     format_play_changes,
 )
 from .runtime import (
@@ -61,12 +62,18 @@ async def broadcast_steam_info(
     if scene_store.is_disabled(scene):
         return False
 
-    changes = get_steam_state().compare(old_players, new_players)
+    cfg = get_config()
+    ignored_games = [
+        *cfg.steam_default_ignored_games,
+        *scene_store.get_ignored_games(scene),
+    ]
+    filtered_old = filter_ignored_games(old_players, ignored_games)
+    filtered_new = filter_ignored_games(new_players, ignored_games)
+    changes = get_steam_state().compare(filtered_old, filtered_new)
     if not changes:
         return False
 
     text_content = format_play_changes(changes)
-    cfg = get_config()
     client = get_steam_client()
     renderer = get_renderer()
     image_bytes: bytes | None = None

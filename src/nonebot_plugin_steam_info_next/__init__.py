@@ -17,9 +17,13 @@ __plugin_meta__ = PluginMetadata(
     name="Steam Info Next",
     description="跨平台播报绑定的 Steam 好友状态与资料卡片",
     usage=(
-        "steambind [Steam ID 或好友代码] / steamadd [Steam ID 或好友代码] / "
-        "steamunbind / steamlist / steamcheck / steaminfo / "
-        "steamenable / steamdisable / steamupdate"
+        "steam [help] | steam bind <SteamID|好友代码> | "
+        "steam add <SteamID|好友代码> | "
+        "steam unbind [<@用户|SteamID|好友代码>] | "
+        "steam list | steam check | "
+        "steam info [<@用户|SteamID|好友代码>] | "
+        "steam ignore [(add|del) <游戏名|AppID>] | "
+        "steam (enable|disable) | steam update <名称> <图片>"
     ),
     type="application",
     homepage="https://github.com/Misty02600/nonebot-plugin-steam-info-next",

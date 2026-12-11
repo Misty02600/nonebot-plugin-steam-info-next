@@ -34,6 +34,15 @@ class Config(BaseModel):
         ge=1,
         description="确认玩家停止游玩所需的连续空状态轮询次数；设为 1 时立即播报停玩",
     )
+    steam_default_ignored_games: list[str] = Field(
+        default_factory=lambda: [
+            "Wallpaper Engine",
+            "Lossless Scaling",
+            "Soundpad",
+            "Blender",
+        ],
+        description="默认忽略播报的游戏名或 AppID 列表",
+    )
     steam_font_regular_path: str = Field(
         default="fonts/MiSans-Regular.ttf",
         description="Regular 字体文件路径",
@@ -69,3 +78,8 @@ class Config(BaseModel):
         if isinstance(v, str):
             return [v] if v else []
         return v
+
+    @field_validator("steam_default_ignored_games")
+    @classmethod
+    def clean_ignored_games(cls, v: list[str]) -> list[str]:
+        return [cleaned for item in v if (cleaned := item.strip())]

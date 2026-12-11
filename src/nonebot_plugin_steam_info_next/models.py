@@ -21,6 +21,7 @@ class SceneConfig(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True
     name: str = ""
     disabled: bool = False
     binds: list[BindRecord] = msgspec.field(default_factory=list)
+    ignored_games: list[str] = msgspec.field(default_factory=list)
 
 
 class SceneDataStore(msgspec.Struct, forbid_unknown_fields=True):

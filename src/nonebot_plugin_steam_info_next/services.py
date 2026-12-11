@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from .models import (
@@ -130,6 +131,32 @@ class SteamInfoState:
                 kind = "start"
             changes.append(PlayChange(kind=kind, current=current, previous=previous))
         return changes
+
+
+def filter_ignored_games(
+    players: Sequence[TrackedPlayer],
+    ignored_games: Sequence[str],
+) -> list[TrackedPlayer]:
+    """将命中忽略名单的玩家快照视为未在游玩，用于按场景过滤自动播报。"""
+    ignored = {item.strip().casefold() for item in ignored_games if item.strip()}
+    if not ignored:
+        return list(players)
+
+    filtered: list[TrackedPlayer] = []
+    for player in players:
+        game_name = (player.summary.game_name or "").strip().casefold()
+        game_id = (player.summary.game_id or "").strip().casefold()
+        if (game_name and game_name in ignored) or (game_id and game_id in ignored):
+            filtered.append(
+                TrackedPlayer(
+                    summary=replace(player.summary, game_name=None, game_id=None),
+                    game_start_time=None,
+                    game_end_time=player.game_end_time,
+                )
+            )
+        else:
+            filtered.append(player)
+    return filtered
 
 
 def format_play_changes(
