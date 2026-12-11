@@ -11,6 +11,12 @@ def _sample_icon_bytes() -> bytes:
     return DEFAULT_AVATAR_PATH.read_bytes()
 
 
+def _sample_header_bytes() -> bytes:
+    from nonebot_plugin_steam_info_next.infra.render import ICONS_DIR
+
+    return (ICONS_DIR / "parent_status.png").read_bytes()
+
+
 def _make_renderer():
     from nonebot_plugin_steam_info_next.infra.render import SteamCardRenderer
 
@@ -66,24 +72,73 @@ async def test_render_friends_status_covers_all_sections() -> None:
     assert len(png) > 1000
 
 
-async def test_render_start_gaming_supports_single_and_stacked_cards() -> None:
-    from nonebot_plugin_steam_info_next.models import StartGamingItem
+async def test_render_play_changes_supports_three_states_frames_and_fallback() -> None:
+    from nonebot_plugin_steam_info_next.models import PlayChangeItem
 
     renderer = _make_renderer()
     avatar = _sample_icon_bytes()
+    background = _sample_header_bytes()
 
-    single = await renderer.render_start_gaming(
-        [StartGamingItem(avatar=avatar, friend_name="Alice", game_name="Hades II")]
-    )
-    stacked = await renderer.render_start_gaming(
+    single_fallback = await renderer.render_play_changes(
         [
-            StartGamingItem(avatar=avatar, friend_name="Alice", game_name="Hades II"),
-            StartGamingItem(avatar=avatar, friend_name="Bob", game_name="Balatro"),
+            PlayChangeItem(
+                kind="start",
+                avatar=avatar,
+                friend_name="Alice",
+                game_name="Hades II",
+                status_label="正在玩",
+                game_background=None,
+            )
         ]
     )
-    assert single.startswith(PNG_MAGIC)
+    single_stop = await renderer.render_play_changes(
+        [
+            PlayChangeItem(
+                kind="stop",
+                avatar=avatar,
+                friend_name="Alice",
+                game_name="Hades II",
+                status_label="已停止游玩 · 30 分钟",
+                avatar_frame=avatar,
+                game_background=background,
+            )
+        ]
+    )
+    stacked = await renderer.render_play_changes(
+        [
+            PlayChangeItem(
+                kind="start",
+                avatar=avatar,
+                friend_name="Alice",
+                game_name="Hades II",
+                status_label="正在玩",
+                avatar_frame=avatar,
+                game_background=background,
+            ),
+            PlayChangeItem(
+                kind="change",
+                avatar=avatar,
+                friend_name="Bob",
+                game_name="Elden Ring",
+                status_label="切换自 Hollow Knight",
+                game_background=background,
+            ),
+            PlayChangeItem(
+                kind="stop",
+                avatar=avatar,
+                friend_name="Carol",
+                game_name="Balatro",
+                status_label="已停止游玩 · 1 小时 20 分钟",
+                avatar_frame=avatar,
+                game_background=None,
+            ),
+        ]
+    )
+    assert single_fallback.startswith(PNG_MAGIC)
+    assert single_stop.startswith(PNG_MAGIC)
     assert stacked.startswith(PNG_MAGIC)
-    assert len(stacked) > len(single)
+    assert single_stop != single_fallback
+    assert len(stacked) > len(single_fallback)
 
 
 async def test_render_player_profile_and_missing_font_fallback(tmp_path: Path) -> None:

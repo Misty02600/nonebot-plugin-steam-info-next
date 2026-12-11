@@ -23,7 +23,14 @@ ICONS_DIR = Path(__file__).parent / "assets" / "icons"
 STEAM_SUMMARIES_URL = (
     "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/"
 )
-_FRAME_NONE_SUFFIX = "none"
+STEAM_GAME_HERO_URL = (
+    "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
+)
+STEAM_GAME_HEADER_URL = (
+    "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/header.jpg"
+)
+_NONE_CACHE_SUFFIX = "none"
+_GAME_CACHE_TTL_MULTIPLIER = 30
 _DEFAULT_TIMEOUT = httpx.Timeout(15.0)
 _MAX_ASSET_CONCURRENCY = 4
 
@@ -90,6 +97,7 @@ class SteamAPIClient:
         batch_delay: float = 1.5,
         backoff_factor: float = 2.0,
         cache_ttl: int = 86400,
+        game_cache_ttl: int | None = None,
     ) -> None:
         self._api_keys = api_keys
         self._cache_dir = cache_dir
@@ -98,6 +106,11 @@ class SteamAPIClient:
         self._batch_delay = batch_delay
         self._backoff_factor = backoff_factor
         self._cache_ttl = cache_ttl
+        self._game_cache_ttl = (
+            cache_ttl * _GAME_CACHE_TTL_MULTIPLIER
+            if game_cache_ttl is None
+            else game_cache_ttl
+        )
         self._http: httpx.AsyncClient | None = None
         self._asset_semaphore = asyncio.Semaphore(_MAX_ASSET_CONCURRENCY)
         self._default_avatar = (ICONS_DIR / "unknown_avatar.jpg").read_bytes()
@@ -203,25 +216,17 @@ class SteamAPIClient:
         )
 
     async def fetch_avatar_frame(self, steam_id: str) -> bytes | None:
-        """获取玩家 Steam 头像框 PNG 字节；无头像框时写入空标记缓存，均受 TTL 约束。"""
-        none_marker = self._cache_path(f"avatar_frame_{steam_id}_{_FRAME_NONE_SUFFIX}")
-        if self._cache_dir is not None:
-            cached = sorted(
-                [
-                    Path(path)
-                    async for path in anyio.Path(self._cache_dir).glob(
-                        f"avatar_frame_{steam_id}_*.png"
-                    )
-                ]
-            )
-            for path in cached:
-                data = await self._read_fresh_cache(path)
-                if data is not None:
-                    return data
-            if none_marker is not None and await self._is_cache_fresh(
-                anyio.Path(none_marker)
-            ):
-                return None
+        """获取玩家 Steam 头像框字节；无头像框时写入空标记缓存，均受 TTL 约束。"""
+        cache_file = self._cache_path(f"avatar_frame_{steam_id}.img")
+        none_marker = self._cache_path(f"avatar_frame_{steam_id}_{_NONE_CACHE_SUFFIX}")
+        if cache_file is not None:
+            cached = await self._read_fresh_cache(cache_file)
+            if cached is not None:
+                return cached
+        if none_marker is not None and await self._is_cache_fresh(
+            anyio.Path(none_marker)
+        ):
+            return None
 
         account_id = int(steam_id) - STEAM_ID_OFFSET
         if account_id <= 0:
@@ -246,11 +251,7 @@ class SteamAPIClient:
                 await anyio.Path(none_marker).write_bytes(b"")
             return None
 
-        frame_key = frame_url.rsplit("/", 1)[-1].split("?", 1)[0]
-        return await self._fetch_optional(
-            frame_url,
-            cache_file=self._cache_path(f"avatar_frame_{steam_id}_{frame_key}"),
-        )
+        return await self._fetch_optional(frame_url, cache_file=cache_file)
 
     async def fetch_game_icon(self, app_id: str) -> bytes | None:
         """获取 Steam 游戏社区图标字节。"""
@@ -277,6 +278,52 @@ class SteamAPIClient:
         if match is None:
             return None
         return await self._fetch_optional(match.group(1), cache_file=cache_file)
+
+    async def fetch_game_background(self, app_id: str) -> bytes | None:
+        """获取 Steam 游戏播报背景图，优先 library_hero.jpg，缺失时降级 header.jpg。
+
+        命中的背景图按较长 TTL 磁盘缓存（默认 30 天）；仅当两个来源均明确返回 404 时
+        写入常规 TTL 空标记缓存，网络或服务端异常不写空标记以便后续重试。
+        """
+        cleaned = app_id.strip()
+        if not cleaned or not (cleaned.isascii() and cleaned.isdecimal()):
+            return None
+        cache_file = self._cache_path(f"game_bg_{cleaned}.jpg")
+        none_marker = self._cache_path(f"game_bg_{cleaned}_{_NONE_CACHE_SUFFIX}")
+        if cache_file is not None:
+            cached = await self._read_fresh_cache(cache_file, ttl=self._game_cache_ttl)
+            if cached is not None:
+                return cached
+        if none_marker is not None and await self._is_cache_fresh(
+            anyio.Path(none_marker)
+        ):
+            return None
+
+        all_not_found = True
+        for url_tpl in (STEAM_GAME_HERO_URL, STEAM_GAME_HEADER_URL):
+            url = url_tpl.format(app_id=cleaned)
+            try:
+                async with self._asset_semaphore:
+                    response = await self._get_http().get(url)
+            except Exception as exc:
+                logger.debug(f"拉取远程图片失败 {url}: {exc!r}")
+                all_not_found = False
+                continue
+
+            if response.status_code == 200 and response.content:
+                if cache_file is not None:
+                    await anyio.Path(cache_file.parent).mkdir(
+                        parents=True, exist_ok=True
+                    )
+                    await anyio.Path(cache_file).write_bytes(response.content)
+                return response.content
+            if response.status_code != 404:
+                all_not_found = False
+
+        if all_not_found and none_marker is not None:
+            await anyio.Path(none_marker.parent).mkdir(parents=True, exist_ok=True)
+            await anyio.Path(none_marker).write_bytes(b"")
+        return None
 
     async def get_player_profile(self, steam_id: str) -> PlayerProfile:
         """抓取并解析 Steam 个人主页资料与近期游戏数据。"""
@@ -510,22 +557,27 @@ class SteamAPIClient:
 
         return None
 
-    async def _is_cache_fresh(self, apath: anyio.Path) -> bool:
+    async def _is_cache_fresh(
+        self, apath: anyio.Path, *, ttl: int | None = None
+    ) -> bool:
         """检查缓存文件是否存在且未超过 TTL；过期文件会被直接删除。"""
         if not await apath.exists():
             return False
+        effective_ttl = self._cache_ttl if ttl is None else ttl
         try:
             stat = await apath.stat()
-            if time.time() - stat.st_mtime < self._cache_ttl:
+            if time.time() - stat.st_mtime < effective_ttl:
                 return True
             await apath.unlink()
         except (OSError, ValueError) as exc:
             logger.warning(f"检查缓存文件 {apath} 失败: {exc!r}")
         return False
 
-    async def _read_fresh_cache(self, cache_file: Path) -> bytes | None:
+    async def _read_fresh_cache(
+        self, cache_file: Path, *, ttl: int | None = None
+    ) -> bytes | None:
         apath = anyio.Path(cache_file)
-        if not await self._is_cache_fresh(apath):
+        if not await self._is_cache_fresh(apath, ttl=ttl):
             return None
         try:
             return await apath.read_bytes()
@@ -555,7 +607,7 @@ class SteamAPIClient:
         try:
             async with self._asset_semaphore:
                 response = await self._get_http().get(url)
-            if response.status_code == 200:
+            if response.status_code == 200 and response.content:
                 if cache_file is not None:
                     await anyio.Path(cache_file.parent).mkdir(
                         parents=True, exist_ok=True

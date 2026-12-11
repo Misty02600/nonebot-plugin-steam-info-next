@@ -111,9 +111,13 @@ class FriendStatusItem:
 
 
 @dataclass(slots=True)
-class StartGamingItem:
-    """开始游戏通知卡片中的单条玩家数据。"""
+class PlayChangeItem:
+    """播报卡片中的单条玩家游玩状态变化数据。"""
 
+    kind: Literal["start", "change", "stop"]
     avatar: bytes
     friend_name: str
     game_name: str
+    status_label: str
+    avatar_frame: bytes | None = None
+    game_background: bytes | None = None

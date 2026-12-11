@@ -94,10 +94,11 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
         fetch_avatar=AsyncMock(return_value=b"avatar"),
         fetch_avatar_frame=AsyncMock(return_value=None),
         fetch_game_icon=AsyncMock(return_value=None),
+        fetch_game_background=AsyncMock(return_value=b"bg"),
     )
     renderer = SimpleNamespace(
         render_friends_status=AsyncMock(return_value=b"\x89PNGfake"),
-        render_start_gaming=AsyncMock(return_value=b"\x89PNGfake"),
+        render_play_changes=AsyncMock(return_value=b"\x89PNGfake"),
     )
 
     monkeypatch.setattr(tasks, "get_store", lambda: scene_store)
@@ -282,7 +283,7 @@ async def test_action_failed_and_mid_render_disable_cancel_safely(
         r.store.disable(r.refs.qq)
         return b"\x89PNGfake"
 
-    r.renderer.render_start_gaming = AsyncMock(side_effect=disable_during_render)
+    r.renderer.render_play_changes = AsyncMock(side_effect=disable_during_render)
     assert not await r.tasks.broadcast_steam_info(
         r.refs.qq,
         [_tracked()],
@@ -586,3 +587,88 @@ async def test_broadcast_ignored_games_default_and_per_scene_isolation(
     assert "Custom Tool" not in sent_by_group[1001]
     assert "Elden Ring" in sent_by_group[1002]
     assert "Custom Tool" in sent_by_group[1002]
+
+
+async def test_part_broadcast_renders_stacked_three_state_card(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+
+    r = task_rig
+    r.config.steam_broadcast_type = "part"
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface(
+            [SimpleNamespace(id="1001", type=SceneType.GROUP)]
+        ),
+    )
+    await r.availability.initialize(r.qq)
+    delivery = r.availability.resolve_delivery(r.refs.qq, [r.qq])
+    assert delivery is not None
+
+    old = [
+        _tracked("steam-1", game=None),
+        _tracked("steam-2", game="Hollow Knight", game_id="367520"),
+        _tracked("steam-3", game="Balatro", game_id="2379780"),
+    ]
+    new = [
+        _tracked("steam-1", game="Hades II", game_id="1145350"),
+        _tracked("steam-2", game="Elden Ring", game_id="1245620"),
+        _tracked("steam-3", game=None),
+    ]
+
+    assert await r.tasks.broadcast_steam_info(
+        r.refs.qq, old, new, bot=delivery[0], target=delivery[1]
+    )
+    r.renderer.render_play_changes.assert_awaited_once()
+    rendered_items = r.renderer.render_play_changes.await_args.args[0]
+    assert [item.kind for item in rendered_items] == ["start", "change", "stop"]
+    assert [item.game_name for item in rendered_items] == [
+        "Hades II",
+        "Elden Ring",
+        "Balatro",
+    ]
+    assert all(item.game_background == b"bg" for item in rendered_items)
+
+    r.qq_send.assert_awaited_once()
+    sent_msg = r.qq_send.await_args.kwargs["message"]
+    assert any(seg.type == "text" for seg in sent_msg)
+    assert any(seg.type == "image" for seg in sent_msg)
+
+    # 仅停玩事件时 part 模式同样出图且附带文案
+    r.renderer.render_play_changes.reset_mock()
+    r.qq_send.reset_mock()
+    assert await r.tasks.broadcast_steam_info(
+        r.refs.qq,
+        [_tracked("steam-3", game="Balatro", game_id=None)],
+        [_tracked("steam-3", game=None)],
+        bot=delivery[0],
+        target=delivery[1],
+    )
+    r.renderer.render_play_changes.assert_awaited_once()
+    stop_items = r.renderer.render_play_changes.await_args.args[0]
+    assert len(stop_items) == 1
+    assert stop_items[0].kind == "stop"
+    assert stop_items[0].game_background is None
+    stop_msg = r.qq_send.await_args.kwargs["message"]
+    assert any(seg.type == "text" for seg in stop_msg)
+    assert any(seg.type == "image" for seg in stop_msg)
+
+    # 卡片渲染异常时自动降级发送纯文本，不丢播报
+    r.qq_send.reset_mock()
+    r.renderer.render_play_changes = AsyncMock(
+        side_effect=RuntimeError("decode failed")
+    )
+    assert await r.tasks.broadcast_steam_info(
+        r.refs.qq,
+        [_tracked("steam-1", game=None)],
+        [_tracked("steam-1", game="Hades II", game_id="1145350")],
+        bot=delivery[0],
+        target=delivery[1],
+    )
+    r.qq_send.assert_awaited_once()
+    fallback_msg = r.qq_send.await_args.kwargs["message"]
+    assert "Hades II" in str(fallback_msg)
+    assert not any(seg.type == "image" for seg in fallback_msg)

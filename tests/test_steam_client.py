@@ -110,9 +110,9 @@ async def test_cache_ttl_expires_avatar_and_frame_none_marker(
     def handler(request: httpx.Request) -> httpx.Response:
         if "miniprofile" in str(request.url):
             return httpx.Response(
-                200, json={"avatar_frame": "https://example.com/frame_gold.png"}
+                200, json={"avatar_frame": "https://example.com/frame_gold.webp"}
             )
-        if "frame_gold.png" in str(request.url):
+        if "frame_gold.webp" in str(request.url):
             return httpx.Response(200, content=b"gold-frame")
         return httpx.Response(200, content=b"fresh-bytes")
 
@@ -140,13 +140,15 @@ async def test_cache_ttl_expires_avatar_and_frame_none_marker(
         assert data == b"fresh-bytes"
         assert avatar_file.read_bytes() == b"fresh-bytes"
 
-        # 过期的空头像框标记失效后，重新拉取并缓存新头像框
+        # 过期的空头像框标记失效后，重新拉取并写入固定缓存文件（兼容 WebP）
         frame = await client.fetch_avatar_frame("76561198000000001")
         assert frame == b"gold-frame"
         assert not none_marker.exists()
         assert (
-            tmp_path / "avatar_frame_76561198000000001_frame_gold.png"
+            tmp_path / "avatar_frame_76561198000000001.img"
         ).read_bytes() == b"gold-frame"
+        # 第二次直接命中固定缓存文件
+        assert await client.fetch_avatar_frame("76561198000000001") == b"gold-frame"
     finally:
         await client.aclose()
 
@@ -275,5 +277,91 @@ async def test_lookup_player_distinguishes_found_not_found_and_unavailable(
         mode = "bad_shape"
         with pytest.raises(SteamAPIUnavailable):
             await client.lookup_player("76561198000000001")
+    finally:
+        await client.aclose()
+
+
+async def test_fetch_game_background_prefers_hero_falls_back_to_header_and_caches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+
+    requested_urls: list[str] = []
+    hero_payload = b"hero-v1"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if "/1245620/library_hero.jpg" in url:
+            return httpx.Response(200, content=hero_payload)
+        if "/400/library_hero.jpg" in url:
+            return httpx.Response(404)
+        if "/400/header.jpg" in url:
+            return httpx.Response(200, content=b"header-fallback")
+        if "/888888888/" in url:
+            raise httpx.ConnectError("network down")
+        if "/777777777/library_hero.jpg" in url:
+            return httpx.Response(503)
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    # cache_ttl=10 时，默认游戏背景 TTL 为 30 倍（300 秒）
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path, cache_ttl=10)
+    try:
+        # 优先命中 library_hero.jpg 并写入缓存，超过常规 TTL(10s) 但未超长 TTL(300s) 仍命中缓存
+        first = await client.fetch_game_background("1245620")
+        assert first == b"hero-v1"
+        cache_file = tmp_path / "game_bg_1245620.jpg"
+        assert cache_file.read_bytes() == b"hero-v1"
+        assert requested_urls == [
+            "https://cdn.akamai.steamstatic.com/steam/apps/1245620/library_hero.jpg"
+        ]
+
+        mid_ts = time.time() - 60
+        os.utime(cache_file, (mid_ts, mid_ts))
+        assert await client.fetch_game_background("1245620") == b"hero-v1"
+        assert len(requested_urls) == 1
+
+        # 超过长 TTL(300s) 后重新拉取并覆盖缓存
+        expired_ts = time.time() - 400
+        os.utime(cache_file, (expired_ts, expired_ts))
+        hero_payload = b"hero-v2"
+        refreshed = await client.fetch_game_background("1245620")
+        assert refreshed == b"hero-v2"
+        assert cache_file.read_bytes() == b"hero-v2"
+        assert len(requested_urls) == 2
+
+        # library_hero.jpg 404 时自动降级拉取 header.jpg 并缓存
+        fallback = await client.fetch_game_background("400")
+        assert fallback == b"header-fallback"
+        assert (tmp_path / "game_bg_400.jpg").read_bytes() == b"header-fallback"
+        assert requested_urls[-2:] == [
+            "https://cdn.akamai.steamstatic.com/steam/apps/400/library_hero.jpg",
+            "https://cdn.akamai.steamstatic.com/steam/apps/400/header.jpg",
+        ]
+
+        # 两个来源均明确 404 时写入短 TTL 空标记，TTL 内不再重复发请求
+        assert await client.fetch_game_background("999999999") is None
+        none_marker = tmp_path / "game_bg_999999999_none"
+        assert none_marker.exists()
+        count_after_404 = len(requested_urls)
+        assert await client.fetch_game_background("999999999") is None
+        assert len(requested_urls) == count_after_404
+
+        # 空标记超过常规 TTL 后失效并重新探测
+        os.utime(none_marker, (mid_ts, mid_ts))
+        assert await client.fetch_game_background("999999999") is None
+        assert len(requested_urls) == count_after_404 + 2
+
+        # 网络异常与 503 不写空标记，下次照常重试
+        assert await client.fetch_game_background("888888888") is None
+        assert not (tmp_path / "game_bg_888888888_none").exists()
+        assert await client.fetch_game_background("777777777") is None
+        assert not (tmp_path / "game_bg_777777777_none").exists()
+
+        before_invalid = len(requested_urls)
+        assert await client.fetch_game_background("") is None
+        assert await client.fetch_game_background("../1245620") is None
+        assert len(requested_urls) == before_invalid
     finally:
         await client.aclose()

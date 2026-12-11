@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 
 import nonebot
@@ -16,7 +17,7 @@ from nonebot_plugin_uniref import SceneRef, encode_ref
 from ..models import TrackedPlayer
 from ..services import (
     build_friend_status_items,
-    build_start_gaming_items,
+    build_play_change_items,
     filter_ignored_games,
     format_play_changes,
 )
@@ -73,23 +74,34 @@ async def broadcast_steam_info(
     if not changes:
         return False
 
-    text_content = format_play_changes(changes)
+    now = time.time()
+    text_content = format_play_changes(changes, now=now)
     client = get_steam_client()
     renderer = get_renderer()
     image_bytes: bytes | None = None
 
     if cfg.steam_broadcast_type == "all":
-        friends = await build_friend_status_items(
-            [item.summary for item in new_players], client
-        )
-        parent_avatar, parent_name = scene_store.get_info(scene)
-        image_bytes = await renderer.render_friends_status(
-            parent_avatar, parent_name, friends
-        )
+        try:
+            friends = await build_friend_status_items(
+                [item.summary for item in new_players], client
+            )
+            parent_avatar, parent_name = scene_store.get_info(scene)
+            image_bytes = await renderer.render_friends_status(
+                parent_avatar, parent_name, friends
+            )
+        except Exception as exc:
+            logger.warning(
+                f"渲染场景 {encode_ref(scene)} 好友状态图失败，降级为纯文本播报: {exc!r}"
+            )
     elif cfg.steam_broadcast_type == "part":
-        start_items = await build_start_gaming_items(changes, client)
-        if start_items:
-            image_bytes = await renderer.render_start_gaming(start_items)
+        try:
+            play_items = await build_play_change_items(changes, client, now=now)
+            if play_items:
+                image_bytes = await renderer.render_play_changes(play_items)
+        except Exception as exc:
+            logger.warning(
+                f"渲染场景 {encode_ref(scene)} 状态变化卡片失败，降级为纯文本播报: {exc!r}"
+            )
 
     # 渲染期间若被禁用，取消投递过期消息。
     if scene_store.is_disabled(scene):

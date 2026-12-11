@@ -299,3 +299,101 @@ def test_filter_ignored_games_by_name_appid_and_transitions() -> None:
     assert [c.kind for c in from_tool] == ["start"]
     start_text = format_play_changes(from_tool, now=1800)
     assert start_text == "Alice 开始玩 Elden Ring 了"
+
+
+async def test_build_play_change_items_covers_three_states_dedups_backgrounds_and_falls_back() -> (
+    None
+):
+    from nonebot_plugin_steam_info_next.models import PlayChange, TrackedPlayer
+    from nonebot_plugin_steam_info_next.services import build_play_change_items
+
+    async def fake_background(app_id: str) -> bytes | None:
+        return b"bg-elden" if app_id == "1245620" else None
+
+    async def fake_frame(steam_id: str) -> bytes | None:
+        return b"frame-1" if steam_id == "1" else None
+
+    fake_client = SimpleNamespace(
+        fetch_avatar=AsyncMock(return_value=b"avatar"),
+        fetch_avatar_frame=AsyncMock(side_effect=fake_frame),
+        fetch_game_background=AsyncMock(side_effect=fake_background),
+    )
+
+    assert await build_play_change_items([], fake_client) == []  # type: ignore[arg-type]
+    fake_client.fetch_avatar.assert_not_awaited()
+    fake_client.fetch_avatar_frame.assert_not_awaited()
+    fake_client.fetch_game_background.assert_not_awaited()
+
+    changes = [
+        # start：拉取当前游戏 1245620 背景图与头像框
+        PlayChange(
+            kind="start",
+            previous=TrackedPlayer(summary=_summary("1", "Alice", game=None)),
+            current=TrackedPlayer(
+                summary=_summary("1", "Alice", game="Elden Ring", game_id="1245620"),
+                game_start_time=2000,
+            ),
+        ),
+        # change：同轮同样切换到 1245620，应复用去重后的单次背景拉取
+        PlayChange(
+            kind="change",
+            previous=TrackedPlayer(
+                summary=_summary("2", "Bob", game="Hollow Knight", game_id="367520"),
+                game_start_time=1000,
+            ),
+            current=TrackedPlayer(
+                summary=_summary("2", "Bob", game="Elden Ring", game_id="1245620"),
+                game_start_time=2000,
+            ),
+        ),
+        # stop：拉取旧游戏 2379780 背景图（模拟拉取失败降级 None），时长优先按 game_end_time 结算
+        PlayChange(
+            kind="stop",
+            previous=TrackedPlayer(
+                summary=_summary("3", "Carol", game="Balatro", game_id="2379780"),
+                game_start_time=1000,
+            ),
+            current=TrackedPlayer(
+                summary=_summary("3", "Carol", game=None),
+                game_end_time=4600,
+            ),
+        ),
+        # stop 且无 game_id / 无 game_start_time：不发背景请求并优雅降级文案
+        PlayChange(
+            kind="stop",
+            previous=TrackedPlayer(
+                summary=_summary("4", "Dave", game="Custom App", game_id=None),
+                game_start_time=None,
+            ),
+            current=TrackedPlayer(summary=_summary("4", "Dave", game=None)),
+        ),
+    ]
+
+    items = await build_play_change_items(
+        changes,
+        fake_client,  # type: ignore[arg-type]
+        now=5000,
+    )
+    assert [item.kind for item in items] == ["start", "change", "stop", "stop"]
+    assert [
+        (item.friend_name, item.game_name, item.status_label) for item in items
+    ] == [
+        ("Alice", "Elden Ring", "正在玩"),
+        ("Bob", "Elden Ring", "切换自 Hollow Knight"),
+        ("Carol", "Balatro", "已停止游玩 · 1 小时 0 分钟"),
+        ("Dave", "Custom App", "已停止游玩"),
+    ]
+    assert [item.avatar_frame for item in items] == [b"frame-1", None, None, None]
+    assert [item.game_background for item in items] == [
+        b"bg-elden",
+        b"bg-elden",
+        None,
+        None,
+    ]
+    # 1245620 仅拉取 1 次，2379780 拉取 1 次，None 不发起请求
+    assert [
+        call.args[0] for call in fake_client.fetch_game_background.await_args_list
+    ] == [
+        "1245620",
+        "2379780",
+    ]

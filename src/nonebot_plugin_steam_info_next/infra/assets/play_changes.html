@@ -1,0 +1,29 @@
+<div class="play-change-stack">
+  {% for item in items %}
+  <div class="play-change-card play-change-card-{{ item.theme }}{% if loop.last %} play-change-card-last{% endif %}">
+    {% if item.game_background_src %}
+    <div class="play-change-bg-wrap">
+      <img class="play-change-bg" src="{{ item.game_background_src }}" alt="" />
+    </div>
+    <div class="play-change-overlay"></div>
+    {% endif %}
+    <div class="play-change-avatar-slot">
+      <div class="play-change-avatar-frame{% if item.avatar_frame_src %} play-change-avatar-frame-decorated{% endif %}">
+        <div class="play-change-avatar-wrap">
+          <img class="play-change-avatar" src="{{ item.avatar_src }}" alt="" />
+        </div>
+      </div>
+      {% if item.avatar_frame_src %}
+      <div class="play-change-steam-frame-wrap">
+        <img class="play-change-steam-frame" src="{{ item.avatar_frame_src }}" alt="" />
+      </div>
+      {% endif %}
+    </div>
+    <div class="play-change-info">
+      <div class="play-change-name">{{ item.display_name }}</div>
+      <div class="play-change-label">{{ item.status_label }}</div>
+      <div class="play-change-game">{{ item.game_name }}</div>
+    </div>
+  </div>
+  {% endfor %}
+</div>

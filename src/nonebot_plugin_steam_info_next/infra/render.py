@@ -10,14 +10,14 @@ from typing import Any
 from nonebot.log import logger
 from takumi_py import FontResource, ImageResource, Renderer, TemplateRenderer
 
-from ..models import FriendStatusItem, PlayerProfile, StartGamingItem
+from ..models import FriendStatusItem, PlayChangeItem, PlayerProfile
 
 ASSETS_DIR = Path(__file__).parent / "assets"
 ICONS_DIR = ASSETS_DIR / "icons"
 STYLESHEET_TEXT = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
 
 FRIENDS_CARD_WIDTH = 400
-START_GAMING_WIDTH = 380
+PLAY_CHANGE_CARD_WIDTH = 440
 PROFILE_CARD_WIDTH = 840
 IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
@@ -219,28 +219,46 @@ class SteamCardRenderer:
             dynamic_images=dynamic_images,
         )
 
-    async def render_start_gaming(self, items: Sequence[StartGamingItem]) -> bytes:
-        """渲染一条或多条好友开始游戏通知卡片并返回 PNG 字节。"""
+    async def render_play_changes(self, items: Sequence[PlayChangeItem]) -> bytes:
+        """渲染一条或多条三态（start / change / stop）游玩状态变化播报卡片。"""
         dynamic_images: list[ImageResource] = []
-        serialized: list[dict[str, str]] = []
+        serialized: list[dict[str, str | None]] = []
         for idx, item in enumerate(items):
-            avatar_src = f"img://start-{idx}"
+            avatar_src = f"img://change-avatar-{idx}"
             dynamic_images.append(
                 ImageResource(src=avatar_src, data=item.avatar, cache="none")
             )
+            avatar_frame_src: str | None = None
+            if item.avatar_frame is not None:
+                avatar_frame_src = f"img://change-frame-{idx}"
+                dynamic_images.append(
+                    ImageResource(
+                        src=avatar_frame_src, data=item.avatar_frame, cache="none"
+                    )
+                )
+            bg_src: str | None = None
+            if item.game_background is not None:
+                bg_src = f"img://change-bg-{idx}"
+                dynamic_images.append(
+                    ImageResource(src=bg_src, data=item.game_background, cache="none")
+                )
             serialized.append(
                 {
+                    "theme": "stop" if item.kind == "stop" else "active",
                     "avatar_src": avatar_src,
+                    "avatar_frame_src": avatar_frame_src,
+                    "game_background_src": bg_src,
                     "display_name": item.friend_name,
+                    "status_label": item.status_label,
                     "game_name": item.game_name,
                 }
             )
 
         return await asyncio.to_thread(
             self._render_sync,
-            "start_gaming.html",
+            "play_changes.html",
             {"items": serialized},
-            width=START_GAMING_WIDTH,
+            width=PLAY_CHANGE_CARD_WIDTH,
             dynamic_images=dynamic_images,
         )
 

@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING
 from .models import (
     FriendStatusItem,
     PlayChange,
+    PlayChangeItem,
     PlayerSummary,
-    StartGamingItem,
     TrackedPlayer,
 )
 from .utils import format_duration, resolve_player_status
@@ -230,22 +230,87 @@ async def build_friend_status_items(
     return list(await asyncio.gather(*(_build_one(player) for player in players)))
 
 
-async def build_start_gaming_items(
+async def build_play_change_items(
     changes: Sequence[PlayChange],
     client: SteamAPIClient,
-) -> list[StartGamingItem]:
-    """并发拉取开玩玩家头像，组装开始游戏通知卡片条目。"""
-    started = [change for change in changes if change.kind == "start"]
-    if not started:
+    *,
+    now: float | None = None,
+) -> list[PlayChangeItem]:
+    """并发拉取头像、头像框与游戏背景图，组装 start / change / stop 三态播报卡片条目。"""
+    if not changes:
         return []
 
-    async def _build_one(change: PlayChange) -> StartGamingItem:
-        player = change.current.summary
-        avatar = await client.fetch_avatar(player)
-        return StartGamingItem(
-            avatar=avatar,
-            friend_name=player.persona_name,
-            game_name=player.game_name or "",
+    current_ts = time.time() if now is None else now
+    # 按 game_id 去重拉取背景图，避免同轮多人游玩同一款游戏时重复请求或并发写同一缓存文件。
+    background_ids = list(
+        dict.fromkeys(
+            game_id
+            for change in changes
+            if (
+                game_id := (
+                    change.previous.summary.game_id
+                    if change.kind == "stop"
+                    else change.current.summary.game_id
+                )
+            )
+            is not None
         )
+    )
+    avatars, avatar_frames, backgrounds = await asyncio.gather(
+        asyncio.gather(
+            *(client.fetch_avatar(change.current.summary) for change in changes)
+        ),
+        asyncio.gather(
+            *(
+                client.fetch_avatar_frame(change.current.summary.steam_id)
+                for change in changes
+            )
+        ),
+        asyncio.gather(
+            *(client.fetch_game_background(app_id) for app_id in background_ids)
+        ),
+    )
+    background_by_id = dict(zip(background_ids, backgrounds, strict=True))
 
-    return list(await asyncio.gather(*(_build_one(change) for change in started)))
+    items: list[PlayChangeItem] = []
+    for change, avatar, avatar_frame in zip(
+        changes, avatars, avatar_frames, strict=True
+    ):
+        player = change.current.summary
+        if change.kind == "start":
+            game_name = player.game_name or ""
+            game_id = player.game_id
+            status_label = "正在玩"
+        elif change.kind == "change":
+            game_name = player.game_name or ""
+            game_id = player.game_id
+            old_game = change.previous.summary.game_name
+            status_label = f"切换自 {old_game}" if old_game else "切换游玩"
+        else:
+            game_name = change.previous.summary.game_name or ""
+            game_id = change.previous.summary.game_id
+            if change.previous.game_start_time is not None:
+                end_ts = (
+                    change.current.game_end_time
+                    if change.current.game_end_time is not None
+                    else current_ts
+                )
+                duration = format_duration(end_ts - change.previous.game_start_time)
+                status_label = f"已停止游玩 · {duration}"
+            else:
+                status_label = "已停止游玩"
+
+        items.append(
+            PlayChangeItem(
+                kind=change.kind,
+                avatar=avatar,
+                friend_name=player.persona_name,
+                game_name=game_name,
+                status_label=status_label,
+                avatar_frame=avatar_frame,
+                game_background=background_by_id.get(game_id)
+                if game_id is not None
+                else None,
+            )
+        )
+    return items
