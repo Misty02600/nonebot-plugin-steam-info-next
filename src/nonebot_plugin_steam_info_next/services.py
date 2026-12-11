@@ -16,6 +16,8 @@ from .models import (
     PlayChange,
     PlayChangeItem,
     PlayerSummary,
+    PlaytimeWallData,
+    PlaytimeWallTile,
     StoreAppInfo,
     TrackedPlayer,
 )
@@ -23,6 +25,9 @@ from .utils import format_duration, resolve_player_status
 
 if TYPE_CHECKING:
     from .infra.steam_client import SteamAPIClient
+
+WALL_GRID_COLS = 24
+MAX_WALL_GAMES = 80
 
 
 class SteamInfoState:
@@ -415,3 +420,193 @@ async def build_owned_games_card_items(
             )
         )
     return items
+
+
+def _assign_wall_spans(
+    playtimes: Sequence[int], *, cols: int = WALL_GRID_COLS
+) -> list[int]:
+    """按游玩时长为降序游戏列表分配严格同比例（k x k）的离散网格跨度。"""
+    count = len(playtimes)
+    if count == 0:
+        return []
+    if count == 1:
+        return [cols]
+    if count == 2:
+        half = max(1, cols // 2)
+        return [half, half]
+    if count == 3 and cols % 3 == 0:
+        third = cols // 3
+        if playtimes[0] >= playtimes[1] * 2.5:
+            return [third * 2, third, third]
+        return [third, third, third]
+
+    if count <= 8:
+        raw_allowed: tuple[int, ...] = (12, 8, 6, 4)
+        target_area = float(cols * 18)
+    elif count <= 16:
+        raw_allowed = (12, 8, 6, 4, 3)
+        target_area = float(cols * 24)
+    elif count <= 28:
+        raw_allowed = (8, 6, 4, 3, 2)
+        target_area = float(cols * 28)
+    else:
+        raw_allowed = (8, 7, 6, 5, 4, 3, 2, 1)
+        target_area = cols * min(40.0, 30.0 + (count - 28) * 0.18)
+
+    allowed = tuple(k for k in raw_allowed if k <= cols) or (1,)
+    # 略低于面积开方（0.5）的幂指数，既突出头部大作又保留中腰部封面可读性。
+    weights = [max(pt, 1) ** 0.42 for pt in playtimes]
+
+    def _eval(scale: float) -> list[int]:
+        return [min(allowed, key=lambda k: (abs(k - w * scale), -k)) for w in weights]
+
+    lo, hi = 0.0, allowed[0] / min(weights) + 1.0
+    for _ in range(28):
+        mid = (lo + hi) * 0.5
+        if sum(k * k for k in _eval(mid)) < target_area:
+            lo = mid
+        else:
+            hi = mid
+
+    cand_lo, cand_hi = _eval(lo), _eval(hi)
+    area_lo = sum(k * k for k in cand_lo)
+    area_hi = sum(k * k for k in cand_hi)
+    spans = (
+        cand_lo if abs(area_lo - target_area) <= abs(area_hi - target_area) else cand_hi
+    )
+
+    for idx in range(1, len(spans)):
+        if spans[idx] > spans[idx - 1]:
+            spans[idx] = spans[idx - 1]
+    return spans
+
+
+def _pack_wall_grid(
+    spans: Sequence[int], *, cols: int = WALL_GRID_COLS
+) -> tuple[list[tuple[int, int, int]], int]:
+    """左上优先（Top-Left First-Fit）离散网格装箱，返回 (row, col, span) 与总行数。"""
+    occupied: list[list[bool]] = []
+
+    def _ensure_rows(total_rows: int) -> None:
+        while len(occupied) < total_rows:
+            occupied.append([False] * cols)
+
+    placements: list[tuple[int, int, int]] = []
+    max_row = 0
+    for span in spans:
+        row = 0
+        while True:
+            _ensure_rows(row + span)
+            placed = False
+            for col in range(cols - span + 1):
+                if all(
+                    not occupied[rr][cc]
+                    for rr in range(row, row + span)
+                    for cc in range(col, col + span)
+                ):
+                    for rr in range(row, row + span):
+                        for cc in range(col, col + span):
+                            occupied[rr][cc] = True
+                    placements.append((row, col, span))
+                    max_row = max(max_row, row + span)
+                    placed = True
+                    break
+            if placed:
+                break
+            row += 1
+    return placements, max_row
+
+
+def plan_playtime_wall_layout(
+    games: Sequence[OwnedGame],
+    *,
+    max_games: int = MAX_WALL_GAMES,
+    cols: int = WALL_GRID_COLS,
+) -> tuple[list[tuple[OwnedGame, int, int, int]], int]:
+    """筛选有游玩时长的游戏并按时长降序计算 2:3 离散网格排版。"""
+    deduped: dict[str, OwnedGame] = {}
+    for game in games:
+        if game.playtime_forever <= 0:
+            continue
+        prev = deduped.get(game.app_id)
+        if prev is None or game.playtime_forever > prev.playtime_forever:
+            deduped[game.app_id] = game
+
+    played = sorted(
+        deduped.values(),
+        key=lambda g: (
+            -g.playtime_forever,
+            0 if g.app_id.isdecimal() else 1,
+            int(g.app_id) if g.app_id.isdecimal() else g.app_id,
+        ),
+    )[:max_games]
+    if not played:
+        return [], 0
+
+    spans = _assign_wall_spans([g.playtime_forever for g in played], cols=cols)
+    placements, grid_rows = _pack_wall_grid(spans, cols=cols)
+    return [
+        (game, row, col, span)
+        for game, (row, col, span) in zip(played, placements, strict=True)
+    ], grid_rows
+
+
+async def build_playtime_wall(
+    player: PlayerSummary,
+    owned_games: Sequence[OwnedGame],
+    client: SteamAPIClient,
+    *,
+    max_games: int = MAX_WALL_GAMES,
+) -> PlaytimeWallData | None:
+    """并发拉取头像、头像框、竖版封面与全成就标记，组装游玩时长拼图墙渲染数据。
+
+    总游戏数与总时长按公开库全量去重统计；若库中不存在任何游玩时长大于 0 的游戏，
+    不发起额外素材请求并直接返回 ``None``。
+    """
+    unique_owned: dict[str, OwnedGame] = {}
+    for game in owned_games:
+        prev = unique_owned.get(game.app_id)
+        if prev is None or game.playtime_forever > prev.playtime_forever:
+            unique_owned[game.app_id] = game
+
+    all_games = list(unique_owned.values())
+    layout, grid_rows = plan_playtime_wall_layout(
+        all_games, max_games=max_games, cols=WALL_GRID_COLS
+    )
+    if not layout:
+        return None
+
+    tile_app_ids = [game.app_id for game, _, _, _ in layout]
+    avatar, avatar_frame, perfect_ids, covers = await asyncio.gather(
+        client.fetch_avatar(player),
+        client.fetch_avatar_frame(player.steam_id),
+        client.get_perfect_game_ids(player.steam_id, tile_app_ids),
+        asyncio.gather(
+            *(client.fetch_game_portrait(app_id) for app_id in tile_app_ids)
+        ),
+    )
+
+    tiles = [
+        PlaytimeWallTile(
+            app_id=game.app_id,
+            name=game.name,
+            playtime_forever=game.playtime_forever,
+            row=row,
+            col=col,
+            span=span,
+            cover=cover,
+            is_perfect=game.app_id in perfect_ids,
+        )
+        for (game, row, col, span), cover in zip(layout, covers, strict=True)
+    ]
+
+    return PlaytimeWallData(
+        player_name=player.persona_name,
+        avatar=avatar,
+        avatar_frame=avatar_frame,
+        total_games=len(all_games),
+        total_playtime_minutes=sum(max(g.playtime_forever, 0) for g in all_games),
+        grid_cols=WALL_GRID_COLS,
+        grid_rows=grid_rows,
+        tiles=tiles,
+    )

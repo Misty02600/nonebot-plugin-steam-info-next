@@ -35,6 +35,7 @@ def _all_matchers():
         m.steam_list_cmd,
         m.steam_check_cmd,
         m.steam_info_cmd,
+        m.steam_wall_cmd,
         m.steam_ignore_cmd,
         m.steam_ignore_add_cmd,
         m.steam_ignore_del_cmd,
@@ -817,3 +818,144 @@ async def test_library_command_view_on_off_and_permissions(
             view_independent, Message("当前新游戏入库播报已开启"), result=None
         )
         ctx.should_finished(m.steam_library_cmd)
+
+
+async def test_wall_command_targets_boundaries_and_rendering(
+    app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
+) -> None:
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+    from nonebot_plugin_steam_info_next.bot.handlers import query as query_mod
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIUnavailable
+    from nonebot_plugin_steam_info_next.models import OwnedGame
+
+    fake_client = AsyncMock()
+    fake_client.get_owned_games = AsyncMock(
+        side_effect=[
+            SteamAPIUnavailable("down"),
+            None,
+            [OwnedGame("730", "CS2", 0)],
+            [OwnedGame("730", "CS2", 6000), OwnedGame("999", "Backlog", 0)],
+        ]
+    )
+    fake_client.get_player_summaries = AsyncMock(return_value=[])
+    fake_client.fetch_avatar = AsyncMock(return_value=b"avatar")
+    fake_client.fetch_avatar_frame = AsyncMock(return_value=None)
+    fake_client.get_perfect_game_ids = AsyncMock(return_value={"730"})
+    fake_client.fetch_game_portrait = AsyncMock(return_value=b"portrait")
+
+    fake_renderer = AsyncMock()
+    fake_renderer.render_playtime_wall = AsyncMock(return_value=b"\x89PNGwall")
+
+    monkeypatch.setattr(query_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(query_mod, "get_steam_client", lambda: fake_client)
+    monkeypatch.setattr(query_mod, "get_renderer", lambda: fake_renderer)
+
+    scene_store.bind(identities.qq, identities.user2, "76561197960278073")
+
+    async with app.test_matcher([m.steam_cmd, m.steam_wall_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        # 私聊拦截
+        private_event = fake_private_message_event_v11(message=Message("steam wall"))
+        ctx.receive_event(bot, private_event)
+        ctx.should_call_send(
+            private_event, Message("暂不支持在私聊中使用该命令"), result=None
+        )
+        ctx.should_finished(m.steam_wall_cmd)
+
+        # 本人未绑定
+        unbound_self = fake_group_message_event_v11(
+            message=Message("steam wall"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, unbound_self)
+        _expect_group_session(ctx, 1001, 42)
+        ctx.should_call_send(
+            unbound_self,
+            Message("未绑定 SteamID，请先使用 steam bind <SteamID|好友代码> 绑定"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_wall_cmd)
+
+        # @未绑定成员
+        unbound_at = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam wall "), MessageSegment.at(44)]
+            ),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, unbound_at)
+        ctx.should_call_send(unbound_at, Message("该用户未绑定 SteamID"), result=None)
+        ctx.should_finished(m.steam_wall_cmd)
+
+        # 非法 SteamID
+        invalid_id = fake_group_message_event_v11(
+            message=Message("steam wall not_an_id"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, invalid_id)
+        ctx.should_call_send(
+            invalid_id, Message("请输入正确的 SteamID 或好友代码"), result=None
+        )
+        ctx.should_finished(m.steam_wall_cmd)
+
+        # Steam API 失败
+        api_error = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam wall "), MessageSegment.at(43)]
+            ),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, api_error)
+        ctx.should_call_send(
+            api_error,
+            Message("连接 Steam API 失败，请稍后重试"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_wall_cmd)
+
+        # 游戏库未公开
+        private_lib = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam wall "), MessageSegment.at(43)]
+            ),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, private_lib)
+        ctx.should_call_send(
+            private_lib,
+            Message("该账号未公开 Steam 游戏详情"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_wall_cmd)
+
+        # 游戏库无游玩记录（全部 0 时长）
+        zero_playtime = fake_group_message_event_v11(
+            message=Message("steam wall 12345"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, zero_playtime)
+        ctx.should_call_send(
+            zero_playtime,
+            Message("该账号游戏库中还没有可展示的游玩记录"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_wall_cmd)
+
+        # 正常出图（玩家摘要缺失时自动降级用 SteamID 作昵称，不报错）
+        ok_friend_code = fake_group_message_event_v11(
+            message=Message("steam wall 12345"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, ok_friend_code)
+        ctx.should_call_send(
+            ok_friend_code, Message(MessageSegment.image(b"\x89PNGwall")), result=None
+        )
+        ctx.should_finished(m.steam_wall_cmd)
+
+    wall_arg = fake_renderer.render_playtime_wall.await_args.args[0]
+    assert wall_arg.player_name == "76561197960278073"
+    assert wall_arg.total_games == 2
+    assert wall_arg.total_playtime_minutes == 6000
+    assert len(wall_arg.tiles) == 1
+    assert wall_arg.tiles[0].is_perfect is True

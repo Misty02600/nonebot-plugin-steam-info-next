@@ -56,6 +56,11 @@ steam_cmd = on_alconna(
             help_text="查看 Steam 个人主页卡片",
         ),
         Subcommand(
+            "wall",
+            Args["target?#@用户、SteamID 或好友代码", At | str],
+            help_text="查看 Steam 游玩时长拼图墙",
+        ),
+        Subcommand(
             "ignore",
             Subcommand(
                 "add",
@@ -97,6 +102,7 @@ steam_unbind_cmd = steam_cmd.dispatch("unbind", block=True)
 steam_list_cmd = steam_cmd.dispatch("list", block=True)
 steam_check_cmd = steam_cmd.dispatch("check", block=True)
 steam_info_cmd = steam_cmd.dispatch("info", block=True)
+steam_wall_cmd = steam_cmd.dispatch("wall", block=True)
 steam_ignore_cmd = steam_cmd.dispatch("ignore", additional=_is_ignore_view, block=True)
 steam_ignore_add_cmd = steam_cmd.dispatch("ignore.add", block=True)
 steam_ignore_del_cmd = steam_cmd.dispatch("ignore.del", block=True)

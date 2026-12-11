@@ -14,6 +14,7 @@ from nonebot_plugin_alconna import Image, SerializeFailed, Target, Text, UniMess
 from nonebot_plugin_apscheduler import scheduler
 from nonebot_plugin_uniref import SceneRef, encode_ref
 
+from ..infra.steam_client import SteamAPIUnavailable
 from ..models import OwnedGame, PlayerSummary, StoreAppInfo, TrackedPlayer
 from ..services import (
     build_friend_status_items,
@@ -306,11 +307,24 @@ async def run_owned_games_cycle() -> None:
         return
 
     client = get_steam_client()
-    results = await asyncio.gather(*(client.get_owned_games(sid) for sid in unique_ids))
+    results = await asyncio.gather(
+        *(client.get_owned_games(sid) for sid in unique_ids),
+        return_exceptions=True,
+    )
 
     raw_additions: dict[str, list[OwnedGame]] = {}
     dirty = False
     for steam_id, current_games in zip(unique_ids, results, strict=True):
+        if isinstance(current_games, SteamAPIUnavailable):
+            logger.debug(
+                f"轮询 Steam 账号 {steam_id} 游戏库失败，跳过本轮: {current_games}"
+            )
+            continue
+        if isinstance(current_games, BaseException):
+            logger.warning(
+                f"轮询 Steam 账号 {steam_id} 游戏库异常，跳过本轮: {current_games!r}"
+            )
+            continue
         if current_games is None:
             continue
         current_ids = [game.app_id for game in current_games]

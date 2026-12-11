@@ -9,12 +9,20 @@ from nonebot_plugin_alconna import At, Image, Match, UniMessage
 from nonebot_plugin_uninfo import Uninfo
 from nonebot_plugin_uniref import RefContext, encode_ref
 
-from ...services import build_friend_status_items
+from ...infra.steam_client import SteamAPIUnavailable
+from ...models import PlayerSummary
+from ...services import build_friend_status_items, build_playtime_wall
 from ...utils import parse_steam_id, to_friend_code
 from ..availability import extract_scene_display
 from ..runtime import get_renderer, get_steam_client, get_store
 from .depends import SceneGuard
-from .matcher import steam_check_cmd, steam_help_cmd, steam_info_cmd, steam_list_cmd
+from .matcher import (
+    steam_check_cmd,
+    steam_help_cmd,
+    steam_info_cmd,
+    steam_list_cmd,
+    steam_wall_cmd,
+)
 
 HELP_TEXT = """\
 Steam Info 命令列表：
@@ -25,6 +33,7 @@ Steam Info 命令列表：
 - steam list：列出已绑定的 Steam 账号
 - steam check：查看当前群或频道的 Steam 好友状态图
 - steam info [<@用户|SteamID|好友代码>]：查看 Steam 个人主页卡片
+- steam wall [<@用户|SteamID|好友代码>]：查看 Steam 游玩时长拼图墙
 - steam ignore [(add|del) <游戏名|AppID>]：查看或管理忽略播报的游戏列表（增删需管理员）
 - steam library [on|off]：查看或管理新游戏入库播报开关（开关需管理员）
 - steam (enable|disable)：启用或禁用播报（仅管理员）"""
@@ -84,11 +93,11 @@ async def check_handle(refs: RefContext, session: Uninfo) -> None:
     await UniMessage(Image(raw=png_bytes)).finish()
 
 
-@steam_info_cmd.handle(parameterless=[SceneGuard])
-async def info_handle(
+async def _resolve_query_steam_id(
     refs: RefContext,
     target: Match[At | str],
-) -> None:
+) -> str:
+    """解析查询命令的可选目标参数，依次支持 @用户、SteamID/好友代码与发起人自身绑定。"""
     scene = refs.scene_ref
     scene_store = get_store()
 
@@ -100,22 +109,66 @@ async def info_handle(
             bind_record = scene_store.get_bind(scene, refs.build_user_ref(value.target))
             if bind_record is None:
                 await UniMessage("该用户未绑定 SteamID").finish()
-            steam_id = bind_record.steam_id
-        else:
-            parsed = parse_steam_id(value)
-            if parsed is None:
-                await UniMessage("请输入正确的 SteamID 或好友代码").finish()
-            steam_id = parsed
-    else:
-        bind_record = scene_store.get_bind(scene, refs.user_ref)
-        if bind_record is None:
-            await UniMessage(
-                "未绑定 SteamID，请先使用 steam bind <SteamID|好友代码> 绑定"
-            ).finish()
-        steam_id = bind_record.steam_id
+            return bind_record.steam_id
 
+        parsed = parse_steam_id(value)
+        if parsed is None:
+            await UniMessage("请输入正确的 SteamID 或好友代码").finish()
+        return parsed
+
+    bind_record = scene_store.get_bind(scene, refs.user_ref)
+    if bind_record is None:
+        await UniMessage(
+            "未绑定 SteamID，请先使用 steam bind <SteamID|好友代码> 绑定"
+        ).finish()
+    return bind_record.steam_id
+
+
+@steam_info_cmd.handle(parameterless=[SceneGuard])
+async def info_handle(
+    refs: RefContext,
+    target: Match[At | str],
+) -> None:
+    steam_id = await _resolve_query_steam_id(refs, target)
     profile = await get_steam_client().get_player_profile(steam_id)
     png_bytes = await get_renderer().render_player_profile(
         profile, to_friend_code(steam_id)
     )
+    await UniMessage(Image(raw=png_bytes)).finish()
+
+
+@steam_wall_cmd.handle(parameterless=[SceneGuard])
+async def wall_handle(
+    refs: RefContext,
+    target: Match[At | str],
+) -> None:
+    steam_id = await _resolve_query_steam_id(refs, target)
+    client = get_steam_client()
+    try:
+        owned_games, summaries = await asyncio.gather(
+            client.get_owned_games(steam_id),
+            client.get_player_summaries([steam_id]),
+        )
+    except SteamAPIUnavailable:
+        await UniMessage("连接 Steam API 失败，请稍后重试").finish()
+
+    if owned_games is None:
+        await UniMessage("该账号未公开 Steam 游戏详情").finish()
+
+    player = (
+        summaries[0]
+        if summaries
+        else PlayerSummary(
+            steam_id=steam_id,
+            persona_name=steam_id,
+            avatar_full="",
+            avatar_hash="",
+            persona_state=0,
+        )
+    )
+    wall = await build_playtime_wall(player, owned_games, client)
+    if wall is None:
+        await UniMessage("该账号游戏库中还没有可展示的游玩记录").finish()
+
+    png_bytes = await get_renderer().render_playtime_wall(wall)
     await UniMessage(Image(raw=png_bytes)).finish()

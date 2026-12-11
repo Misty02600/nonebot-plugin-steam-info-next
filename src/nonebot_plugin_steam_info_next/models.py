@@ -136,6 +136,7 @@ class OwnedGame:
 
     app_id: str
     name: str
+    playtime_forever: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,4 +172,32 @@ class OwnedGamesCardItem:
     avatar: bytes
     friend_name: str
     games: list[OwnedGameEntry]
+    avatar_frame: bytes | None = None
+
+
+@dataclass(slots=True)
+class PlaytimeWallTile:
+    """游玩时长拼图墙中的单块游戏封面网格定位与展示数据。"""
+
+    app_id: str
+    name: str
+    playtime_forever: int
+    row: int
+    col: int
+    span: int
+    cover: bytes | None = None
+    is_perfect: bool = False
+
+
+@dataclass(slots=True)
+class PlaytimeWallData:
+    """Steam 游玩时长拼图墙的完整渲染数据结构。"""
+
+    player_name: str
+    avatar: bytes
+    total_games: int
+    total_playtime_minutes: int
+    grid_cols: int
+    grid_rows: int
+    tiles: list[PlaytimeWallTile]
     avatar_frame: bytes | None = None

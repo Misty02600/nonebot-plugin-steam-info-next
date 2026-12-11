@@ -246,3 +246,76 @@ async def test_render_owned_games_supports_single_multi_discount_and_fallback() 
     assert single.startswith(PNG_MAGIC)
     assert stacked.startswith(PNG_MAGIC)
     assert len(stacked) > len(single)
+
+
+async def test_render_playtime_wall_supports_perfect_badge_frame_and_fallback() -> None:
+    from nonebot_plugin_steam_info_next.infra.render import format_wall_playtime
+    from nonebot_plugin_steam_info_next.models import (
+        PlaytimeWallData,
+        PlaytimeWallTile,
+    )
+
+    assert format_wall_playtime(50520) == "842h"
+    assert format_wall_playtime(6000) == "100h"
+    assert format_wall_playtime(5998) == "100h"
+    assert format_wall_playtime(5994) == "99.9h"
+    assert format_wall_playtime(1110) == "18.5h"
+    assert format_wall_playtime(30) == "0.5h"
+    assert format_wall_playtime(1) == "0.1h"
+    assert format_wall_playtime(0) == "0.0h"
+
+    renderer = _make_renderer()
+    avatar = _sample_icon_bytes()
+    cover = _sample_header_bytes()
+
+    base_wall = PlaytimeWallData(
+        player_name="流转K",
+        avatar=avatar,
+        avatar_frame=None,
+        total_games=98,
+        total_playtime_minutes=157524,
+        grid_cols=24,
+        grid_rows=16,
+        tiles=[
+            PlaytimeWallTile(
+                "730", "CS2", 42000, 0, 0, 16, cover=cover, is_perfect=False
+            ),
+            PlaytimeWallTile(
+                "1245620", "ER", 1110, 0, 16, 6, cover=cover, is_perfect=False
+            ),
+            PlaytimeWallTile(
+                "367520", "HK", 30, 6, 16, 3, cover=None, is_perfect=False
+            ),
+            PlaytimeWallTile(
+                "400", "Portal", 12, 9, 16, 2, cover=cover, is_perfect=False
+            ),
+        ],
+    )
+    perfect_wall = PlaytimeWallData(
+        player_name="流转K",
+        avatar=avatar,
+        avatar_frame=avatar,
+        total_games=98,
+        total_playtime_minutes=157524,
+        grid_cols=24,
+        grid_rows=16,
+        tiles=[
+            PlaytimeWallTile(
+                "730", "CS2", 42000, 0, 0, 16, cover=cover, is_perfect=True
+            ),
+            PlaytimeWallTile(
+                "1245620", "ER", 1110, 0, 16, 6, cover=cover, is_perfect=False
+            ),
+            PlaytimeWallTile("367520", "HK", 30, 6, 16, 3, cover=None, is_perfect=True),
+            PlaytimeWallTile(
+                "400", "Portal", 12, 9, 16, 2, cover=cover, is_perfect=True
+            ),
+        ],
+    )
+
+    png_base = await renderer.render_playtime_wall(base_wall)
+    png_perfect = await renderer.render_playtime_wall(perfect_wall)
+    assert png_base.startswith(PNG_MAGIC)
+    assert png_perfect.startswith(PNG_MAGIC)
+    assert len(png_perfect) > 1000
+    assert png_perfect != png_base

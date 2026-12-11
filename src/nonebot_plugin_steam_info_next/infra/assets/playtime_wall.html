@@ -1,0 +1,49 @@
+<div class="wall-card" style="width: {{ card_width }}px;">
+  <div class="wall-header">
+    <div class="wall-user">
+      <div class="wall-avatar-slot">
+        <div class="wall-avatar-circle{% if avatar_frame_src %} wall-avatar-circle-decorated{% endif %}">
+          <img class="wall-avatar" src="{{ avatar_src }}" alt="" />
+        </div>
+        {% if avatar_frame_src %}
+        <img class="wall-steam-frame" src="{{ avatar_frame_src }}" alt="" />
+        {% endif %}
+      </div>
+      <div class="wall-player-name">{{ player_name }}</div>
+    </div>
+    <div class="wall-stats">
+      <div class="wall-stat">游戏: {{ total_games }}款</div>
+      <div class="wall-stat">总时长: {{ total_hours_text }}</div>
+    </div>
+  </div>
+
+  <div class="wall-grid-wrap">
+    <div class="wall-grid" style="width: {{ canvas_width }}px; height: {{ canvas_height }}px;">
+      {% for tile in tiles %}
+      <div
+        class="wall-tile{% if tile.is_perfect %} wall-tile-perfect{% endif %}"
+        style="left: {{ tile.left }}px; top: {{ tile.top }}px; width: {{ tile.width }}px; height: {{ tile.height }}px;{% if tile.is_perfect %} padding: {{ tile.border_px }}px;{% endif %}"
+      >
+        <div class="wall-tile-inner">
+          <img class="wall-cover" src="{{ tile.cover_src }}" alt="" />
+          {% if tile.playtime_text %}
+          <div class="wall-time-scrim"></div>
+          <div
+            class="wall-time-label"
+            style="font-size: {{ tile.time_font_px }}px; right: {{ tile.time_pad_x }}px; bottom: {{ tile.time_pad_y }}px;"
+          >{{ tile.playtime_text }}</div>
+          {% endif %}
+          {% if tile.is_perfect %}
+          <img
+            class="wall-perfect-badge"
+            src="asset://perfect_ribbon.svg"
+            style="top: {{ tile.badge_offset }}px; right: {{ tile.badge_offset }}px; width: {{ tile.badge_size }}px; height: {{ tile.badge_size }}px;"
+            alt=""
+          />
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</div>

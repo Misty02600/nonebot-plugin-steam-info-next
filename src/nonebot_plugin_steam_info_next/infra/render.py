@@ -15,6 +15,7 @@ from ..models import (
     OwnedGamesCardItem,
     PlayChangeItem,
     PlayerProfile,
+    PlaytimeWallData,
 )
 
 ASSETS_DIR = Path(__file__).parent / "assets"
@@ -25,6 +26,12 @@ FRIENDS_CARD_WIDTH = 400
 PLAY_CHANGE_CARD_WIDTH = 440
 OWNED_GAMES_CARD_WIDTH = 440
 PROFILE_CARD_WIDTH = 840
+WALL_UNIT_W = 36
+WALL_UNIT_H = 54
+WALL_GAP_X = 2
+WALL_GAP_Y = 3
+WALL_PAD_X = 6
+WALL_TIME_MIN_SPAN = 3
 IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
 _STATIC_ICON_NAMES = (
@@ -34,7 +41,30 @@ _STATIC_ICON_NAMES = (
     "zzz_online.png",
     "zzz_gaming.png",
     "default_header_image.jpg",
+    "perfect_ribbon.svg",
 )
+
+
+def format_wall_playtime(minutes: int) -> str:
+    """格式化拼图墙单格游玩时长：>=100h 取整，其余保留 1 位小数（正时长最低 0.1h）。"""
+    hours = max(0, minutes) / 60
+    rounded = round(hours, 1)
+    if rounded >= 100:
+        return f"{round(hours)}h"
+    if minutes > 0 and rounded < 0.1:
+        return "0.1h"
+    return f"{rounded:.1f}h"
+
+
+def _wall_time_style(span: int) -> tuple[int, int, int]:
+    """按格子跨度返回时长角标的字号与右下角内边距。"""
+    if span >= 8:
+        return 19, 10, 7
+    if span >= 6:
+        return 16, 8, 6
+    if span >= 4:
+        return 14, 7, 5
+    return 12, 5, 4
 
 
 def _load_font_resources(
@@ -389,5 +419,94 @@ class SteamCardRenderer:
             "player_status.html",
             context,
             width=PROFILE_CARD_WIDTH,
+            dynamic_images=dynamic_images,
+        )
+
+    async def render_playtime_wall(self, wall: PlaytimeWallData) -> bytes:
+        """渲染小黑盒风竖版 Steam 游玩时长拼图墙并返回 PNG 字节。"""
+        dynamic_images: list[ImageResource] = [
+            ImageResource(src="img://wall-avatar", data=wall.avatar, cache="none")
+        ]
+        avatar_frame_src: str | None = None
+        if wall.avatar_frame is not None:
+            avatar_frame_src = "img://wall-avatar-frame"
+            dynamic_images.append(
+                ImageResource(
+                    src=avatar_frame_src, data=wall.avatar_frame, cache="none"
+                )
+            )
+
+        # 单元尺寸（36x54）与间距（2x3）均严格保持 2:3，确保任意 k x k 跨度的封面比例恒为 2:3。
+        canvas_width = (
+            wall.grid_cols * WALL_UNIT_W + max(wall.grid_cols - 1, 0) * WALL_GAP_X
+        )
+        canvas_height = (
+            wall.grid_rows * WALL_UNIT_H + max(wall.grid_rows - 1, 0) * WALL_GAP_Y
+        )
+        card_width = canvas_width + WALL_PAD_X * 2
+
+        serialized_tiles: list[dict[str, Any]] = []
+        for idx, tile in enumerate(wall.tiles):
+            if tile.cover is not None:
+                cover_src = f"img://wall-cover-{idx}"
+                dynamic_images.append(
+                    ImageResource(src=cover_src, data=tile.cover, cache="none")
+                )
+            else:
+                cover_src = "asset://default_header_image.jpg"
+
+            left = tile.col * (WALL_UNIT_W + WALL_GAP_X)
+            top = tile.row * (WALL_UNIT_H + WALL_GAP_Y)
+            width = tile.span * WALL_UNIT_W + (tile.span - 1) * WALL_GAP_X
+            height = tile.span * WALL_UNIT_H + (tile.span - 1) * WALL_GAP_Y
+            if tile.span >= 8:
+                border_px = 6
+            elif tile.span >= 5:
+                border_px = 4
+            else:
+                border_px = 3
+            badge_size = max(16, min(68, round(width * 0.23)))
+            badge_offset = max(2, round(width * 0.015))
+            show_time = tile.span >= WALL_TIME_MIN_SPAN and tile.playtime_forever > 0
+            time_font_px, time_pad_x, time_pad_y = _wall_time_style(tile.span)
+
+            serialized_tiles.append(
+                {
+                    "left": left,
+                    "top": top,
+                    "width": width,
+                    "height": height,
+                    "cover_src": cover_src,
+                    "is_perfect": tile.is_perfect,
+                    "border_px": border_px,
+                    "badge_size": badge_size,
+                    "badge_offset": badge_offset,
+                    "playtime_text": (
+                        format_wall_playtime(tile.playtime_forever)
+                        if show_time
+                        else None
+                    ),
+                    "time_font_px": time_font_px,
+                    "time_pad_x": time_pad_x,
+                    "time_pad_y": time_pad_y,
+                }
+            )
+
+        context = {
+            "card_width": card_width,
+            "canvas_width": canvas_width,
+            "canvas_height": canvas_height,
+            "avatar_src": "img://wall-avatar",
+            "avatar_frame_src": avatar_frame_src,
+            "player_name": wall.player_name,
+            "total_games": wall.total_games,
+            "total_hours_text": f"{wall.total_playtime_minutes / 60:.1f}h",
+            "tiles": serialized_tiles,
+        }
+        return await asyncio.to_thread(
+            self._render_sync,
+            "playtime_wall.html",
+            context,
+            width=card_width,
             dynamic_images=dynamic_images,
         )

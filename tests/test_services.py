@@ -480,3 +480,113 @@ async def test_owned_games_diff_format_and_card_builder() -> None:
         "6",
         "7",
     ]
+
+
+def test_plan_playtime_wall_layout_invariants_across_distributions() -> None:
+    from nonebot_plugin_steam_info_next.models import OwnedGame
+    from nonebot_plugin_steam_info_next.services import (
+        WALL_GRID_COLS,
+        plan_playtime_wall_layout,
+    )
+
+    # 空列表或全部 0 时长直接返回空排版
+    assert plan_playtime_wall_layout([]) == ([], 0)
+    assert plan_playtime_wall_layout([OwnedGame("1", "Zero", 0)]) == ([], 0)
+
+    # 去重、过滤 0 时长、按时长降序截断
+    mixed = [
+        OwnedGame("10", "Unplayed", 0),
+        OwnedGame("20", "Low", 120),
+        OwnedGame("30", "High", 5000),
+        OwnedGame("30", "HighDup", 3000),
+        OwnedGame("40", "Mid", 900),
+    ]
+    layout, rows = plan_playtime_wall_layout(mixed, max_games=2)
+    assert [g.app_id for g, _, _, _ in layout] == ["30", "40"]
+    assert rows == WALL_GRID_COLS // 2
+
+    # 多档库体量下验证：不越界、零重叠、跨度非递增、严格 k x k 网格
+    distributions = [
+        [6000],
+        [6000, 1200],
+        [500, 400, 350],
+        [5000, 400, 350],
+        [3000, 1500, 900, 600, 300, 120],
+        [int(18000 / (i**1.2)) for i in range(1, 16)],
+        [int(40000 / (i**1.25)) for i in range(1, 95)],
+        [180000, *[int(1500 / (i**0.9)) for i in range(1, 60)]],
+        [1200] * 50,
+    ]
+    for pts in distributions:
+        games = [
+            OwnedGame(str(idx + 1), f"G{idx + 1}", pt) for idx, pt in enumerate(pts)
+        ]
+        placed, grid_rows = plan_playtime_wall_layout(games)
+        assert len(placed) == min(len(pts), 80)
+        assert grid_rows > 0
+
+        occupied: set[tuple[int, int]] = set()
+        prev_span = WALL_GRID_COLS
+        for _, row, col, span in placed:
+            assert 1 <= span <= prev_span
+            prev_span = span
+            assert 0 <= col
+            assert col + span <= WALL_GRID_COLS
+            assert 0 <= row
+            assert row + span <= grid_rows
+            for rr in range(row, row + span):
+                for cc in range(col, col + span):
+                    assert (rr, cc) not in occupied
+                    occupied.add((rr, cc))
+
+
+async def test_build_playtime_wall_counts_full_library_and_skips_unplayed() -> None:
+    from nonebot_plugin_steam_info_next.models import OwnedGame
+    from nonebot_plugin_steam_info_next.services import build_playtime_wall
+
+    fake_client = SimpleNamespace(
+        fetch_avatar=AsyncMock(return_value=b"avatar"),
+        fetch_avatar_frame=AsyncMock(return_value=b"frame"),
+        get_perfect_game_ids=AsyncMock(return_value={"730"}),
+        fetch_game_portrait=AsyncMock(
+            side_effect=lambda app_id: b"cover" if app_id == "730" else None
+        ),
+    )
+
+    # 全 0 时长不发任何素材/成就请求
+    assert (
+        await build_playtime_wall(
+            _summary("1", "Alice"),
+            [OwnedGame("1", "Unplayed", 0)],
+            fake_client,  # type: ignore[arg-type]
+        )
+        is None
+    )
+    fake_client.fetch_avatar.assert_not_awaited()
+    fake_client.get_perfect_game_ids.assert_not_awaited()
+    fake_client.fetch_game_portrait.assert_not_awaited()
+
+    # 总游戏数与总时长按全量统计，拼图按 max_games 截断
+    owned = [
+        OwnedGame("730", "CS2", 6000),
+        OwnedGame("1245620", "ELDEN RING", 2400),
+        OwnedGame("367520", "Hollow Knight", 600),
+        OwnedGame("999", "Backlog", 0),
+    ]
+    wall = await build_playtime_wall(
+        _summary("1", "Alice"),
+        owned,
+        fake_client,  # type: ignore[arg-type]
+        max_games=2,
+    )
+    assert wall is not None
+    assert wall.player_name == "Alice"
+    assert wall.avatar == b"avatar"
+    assert wall.avatar_frame == b"frame"
+    assert wall.total_games == 4
+    assert wall.total_playtime_minutes == 9000
+    assert [(t.app_id, t.is_perfect, t.cover is not None) for t in wall.tiles] == [
+        ("730", True, True),
+        ("1245620", False, False),
+    ]
+    fake_client.get_perfect_game_ids.assert_awaited_once_with("1", ["730", "1245620"])

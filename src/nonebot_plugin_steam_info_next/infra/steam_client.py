@@ -34,9 +34,16 @@ STEAM_SUMMARIES_URL = (
 STEAM_OWNED_GAMES_URL = (
     "https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/"
 )
+STEAM_TOP_ACHIEVEMENTS_URL = (
+    "https://api.steampowered.com/IPlayerService/GetTopAchievementsForGames/v1/"
+)
 STEAM_STORE_APPDETAILS_URL = "https://store.steampowered.com/api/appdetails"
 STEAM_GAME_HERO_URL = (
     "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
+)
+STEAM_GAME_PORTRAIT_SC_URL = "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/library_600x900_schinese.jpg"
+STEAM_GAME_PORTRAIT_URL = (
+    "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/library_600x900.jpg"
 )
 STEAM_GAME_HEADER_URL = (
     "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/header.jpg"
@@ -45,6 +52,9 @@ _NONE_CACHE_SUFFIX = "none"
 _GAME_CACHE_TTL_MULTIPLIER = 30
 _STORE_INFO_TTL = 3600.0
 _STORE_INFO_FAIL_TTL = 300.0
+_PERFECT_GAME_TTL = 600.0
+_ACHIEVEMENTS_BATCH_SIZE = 25
+_ACHIEVEMENTS_MAX_PER_GAME = "5000"
 _DEFAULT_TIMEOUT = httpx.Timeout(15.0)
 _MAX_ASSET_CONCURRENCY = 4
 
@@ -128,6 +138,7 @@ class SteamAPIClient:
         self._http: httpx.AsyncClient | None = None
         self._asset_semaphore = asyncio.Semaphore(_MAX_ASSET_CONCURRENCY)
         self._store_app_cache: dict[str, tuple[float, StoreAppInfo | None]] = {}
+        self._perfect_game_cache: dict[tuple[str, str], tuple[float, bool]] = {}
         self._default_avatar = (ICONS_DIR / "unknown_avatar.jpg").read_bytes()
         self._default_achievement = (
             ICONS_DIR / "default_achievement_image.png"
@@ -213,7 +224,14 @@ class SteamAPIClient:
         return None
 
     async def get_owned_games(self, steam_id: str) -> list[OwnedGame] | None:
-        """获取指定 Steam 账号的公开已拥有游戏列表（含玩过的免费游戏）；私密或失败返回 None。"""
+        """获取指定 Steam 账号的公开已拥有游戏列表（含玩过的免费游戏）。
+
+        Returns:
+            公开游戏列表（0 款时为 ``[]``）；账号未公开游戏详情时返回 ``None``。
+
+        Raises:
+            SteamAPIUnavailable: 所有 API Key 均未拿到合法响应。
+        """
         async with self._asset_semaphore:
             payload = await self._request_web_api_with_retry(
                 STEAM_OWNED_GAMES_URL,
@@ -225,10 +243,10 @@ class SteamAPIClient:
                 },
             )
         if not isinstance(payload, dict):
-            return None
+            raise SteamAPIUnavailable("Steam API 暂时不可用")
         body = payload.get("response")
         if not isinstance(body, dict):
-            return None
+            raise SteamAPIUnavailable("Steam API 返回结构异常")
         raw_games = body.get("games")
         if isinstance(raw_games, list):
             games: list[OwnedGame] = []
@@ -241,10 +259,19 @@ class SteamAPIClient:
                 app_id = str(raw_appid).strip()
                 if not app_id:
                     continue
+                raw_playtime = raw.get("playtime_forever")
+                playtime_forever = (
+                    raw_playtime
+                    if isinstance(raw_playtime, int)
+                    and not isinstance(raw_playtime, bool)
+                    and raw_playtime > 0
+                    else 0
+                )
                 games.append(
                     OwnedGame(
                         app_id=app_id,
                         name=str(raw.get("name") or app_id),
+                        playtime_forever=playtime_forever,
                     )
                 )
             return games
@@ -252,6 +279,103 @@ class SteamAPIClient:
         if body.get("game_count") == 0:
             return []
         return None
+
+    async def get_perfect_game_ids(
+        self, steam_id: str, app_ids: Sequence[str]
+    ) -> set[str]:
+        """批量查询指定游戏中的全成就（完美）AppID 集合，带进程内短缓存；失败降级为空集。"""
+        cleaned_ids = list(
+            dict.fromkeys(
+                cleaned
+                for raw_id in app_ids
+                if (cleaned := raw_id.strip())
+                and cleaned.isascii()
+                and cleaned.isdecimal()
+            )
+        )
+        if not cleaned_ids:
+            return set()
+
+        now = time.monotonic()
+        perfect_ids: set[str] = set()
+        uncached: list[str] = []
+        for app_id in cleaned_ids:
+            cached = self._perfect_game_cache.get((steam_id, app_id))
+            if cached is not None and cached[0] > now:
+                if cached[1]:
+                    perfect_ids.add(app_id)
+            else:
+                uncached.append(app_id)
+
+        if not uncached:
+            return perfect_ids
+
+        async def _fetch_batch(batch: Sequence[str]) -> set[str]:
+            params: dict[str, str] = {
+                "steamid": steam_id,
+                "language": "english",
+                "max_achievements": _ACHIEVEMENTS_MAX_PER_GAME,
+            }
+            for idx, app_id in enumerate(batch):
+                params[f"appids[{idx}]"] = app_id
+
+            async with self._asset_semaphore:
+                payload = await self._request_web_api_with_retry(
+                    STEAM_TOP_ACHIEVEMENTS_URL, params, max_retries=0
+                )
+            if not isinstance(payload, dict):
+                return set()
+            body = payload.get("response")
+            if not isinstance(body, dict):
+                return set()
+            raw_games = body.get("games")
+            if not isinstance(raw_games, list):
+                return set()
+
+            batch_perfect: set[str] = set()
+            for entry in raw_games:
+                if not isinstance(entry, dict):
+                    continue
+                raw_appid = entry.get("appid")
+                if raw_appid is None:
+                    continue
+                app_id = str(raw_appid).strip()
+                total = entry.get("total_achievements")
+                achievements = entry.get("achievements")
+                if (
+                    app_id
+                    and isinstance(total, int)
+                    and not isinstance(total, bool)
+                    and total > 0
+                    and isinstance(achievements, list)
+                    and len(achievements) >= total
+                ):
+                    batch_perfect.add(app_id)
+
+            expires_at = time.monotonic() + _PERFECT_GAME_TTL
+            for app_id in batch:
+                self._perfect_game_cache[(steam_id, app_id)] = (
+                    expires_at,
+                    app_id in batch_perfect,
+                )
+            return batch_perfect
+
+        batches = [
+            uncached[idx : idx + _ACHIEVEMENTS_BATCH_SIZE]
+            for idx in range(0, len(uncached), _ACHIEVEMENTS_BATCH_SIZE)
+        ]
+        results = await asyncio.gather(
+            *(_fetch_batch(batch) for batch in batches),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, set):
+                perfect_ids.update(result)
+            else:
+                logger.debug(
+                    f"批量查询 Steam 账号 {steam_id} 全成就信息异常: {result!r}"
+                )
+        return perfect_ids
 
     async def fetch_store_app_info(self, app_id: str) -> StoreAppInfo | None:
         """查询 Steam 商店 appdetails 获取应用类型、官方中文名与国区价格（带进程内短缓存）。"""
@@ -432,6 +556,18 @@ class SteamAPIClient:
         """获取 Steam 游戏商店横幅封面图（header.jpg），复用长 TTL 磁盘缓存与 404 空标记。"""
         return await self._fetch_game_asset(
             app_id, "game_header", (STEAM_GAME_HEADER_URL,)
+        )
+
+    async def fetch_game_portrait(self, app_id: str) -> bytes | None:
+        """获取 Steam 游戏 2:3 竖版海报，按简中竖版 -> 通用竖版 -> header.jpg 顺序降级并复用长 TTL 缓存。"""
+        return await self._fetch_game_asset(
+            app_id,
+            "game_portrait",
+            (
+                STEAM_GAME_PORTRAIT_SC_URL,
+                STEAM_GAME_PORTRAIT_URL,
+                STEAM_GAME_HEADER_URL,
+            ),
         )
 
     async def _fetch_game_asset(

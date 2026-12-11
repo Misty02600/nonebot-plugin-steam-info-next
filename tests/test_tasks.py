@@ -786,6 +786,7 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
 ) -> None:
     from nonebot_plugin_uninfo import SceneType
 
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIUnavailable
     from nonebot_plugin_steam_info_next.models import OwnedGame, StoreAppInfo
 
     r = task_rig
@@ -793,6 +794,7 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
     r.config.steam_broadcast_type = "none"
     r.store.bind(r.refs.qq, r.refs.user, "steam-1")
     r.store.bind(r.refs.qq, r.refs.user2, "steam-private")
+    r.store.add_watch(r.refs.qq, "steam-down")
     r.store.disable(r.refs.qq)
     r.store.add_ignored_game(r.refs.qq, "1245620")
     r.store.bind(r.refs.qq2, r.refs.user, "steam-1")
@@ -818,7 +820,14 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
         "steam-1": [OwnedGame("367520", "Hollow Knight")],
         "steam-private": None,
     }
-    r.client.get_owned_games = AsyncMock(side_effect=lambda sid: owned_by_id.get(sid))
+    unavailable_ids: set[str] = {"steam-down"}
+
+    async def fake_get_owned(sid: str) -> list[OwnedGame] | None:
+        if sid in unavailable_ids:
+            raise SteamAPIUnavailable("steam down")
+        return owned_by_id.get(sid)
+
+    r.client.get_owned_games = AsyncMock(side_effect=fake_get_owned)
 
     store_info = {
         "1245620": StoreAppInfo(
@@ -838,11 +847,12 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
         side_effect=lambda app_id: store_info.get(app_id)
     )
 
-    # 1. 首轮只建立基线，绝不播报，且私密库不写基线
+    # 1. 首轮只建立基线，绝不播报；私密库与 API 失败账号均不写基线且不影响同轮其他账号
     await r.tasks.run_owned_games_cycle()
     r.qq_send.assert_not_awaited()
     assert r.owned_store.get_known_ids("steam-1") == {"367520"}
     assert not r.owned_store.has_baseline("steam-private")
+    assert not r.owned_store.has_baseline("steam-down")
 
     # 2. 第二轮新增：正式游戏 + Demo + Wallpaper Engine + 无商店详情游戏
     #    Demo 被过滤，steam ignore 不影响入库播报，正常渲染仅发图片（不附带文字），1002 关闭不收
@@ -869,8 +879,18 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
         "1245620",
     ]
 
-    # 3. 退库/漏返后再次出现同一款游戏：只增不减基线保证不重复播报
+    # 3. 退库/漏返或临时 API 不可用后再次恢复：只增不减基线保证不破坏基线、不重复播报
     r.qq_send.reset_mock()
+    unavailable_ids.add("steam-1")
+    await r.tasks.run_owned_games_cycle()
+    unavailable_ids.remove("steam-1")
+    assert r.owned_store.get_known_ids("steam-1") == {
+        "367520",
+        "1245620",
+        "999001",
+        "431960",
+        "555555",
+    }
     owned_by_id["steam-1"] = [OwnedGame("367520", "Hollow Knight")]
     await r.tasks.run_owned_games_cycle()
     owned_by_id["steam-1"] = [

@@ -45,7 +45,9 @@ def _raw_player(
 async def test_get_player_summaries_handles_403_429_and_reuses_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+    )
 
     calls: list[str] = []
 
@@ -78,7 +80,9 @@ async def test_get_player_summaries_handles_403_429_and_reuses_client(
 async def test_get_player_summaries_batches_over_100_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+    )
     from nonebot_plugin_steam_info_next.utils import STEAM_ID_OFFSET
 
     batch_sizes: list[int] = []
@@ -104,7 +108,9 @@ async def test_get_player_summaries_batches_over_100_ids(
 async def test_cache_ttl_expires_avatar_and_frame_none_marker(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+    )
     from nonebot_plugin_steam_info_next.models import PlayerSummary
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -156,7 +162,9 @@ async def test_cache_ttl_expires_avatar_and_frame_none_marker(
 async def test_request_error_returns_empty_list(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+    )
 
     def fail(_request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("offline")
@@ -173,7 +181,9 @@ async def test_request_error_returns_empty_list(
 async def test_get_player_summaries_retries_and_rotates_key_on_failure(
     monkeypatch: pytest.MonkeyPatch, failure_mode: str
 ) -> None:
-    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+    )
 
     calls: list[str] = []
 
@@ -204,7 +214,9 @@ async def test_get_player_summaries_retries_and_rotates_key_on_failure(
 async def test_get_player_profile_unescapes_html_entities(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+    )
 
     page_html = (
         "<html><head>"
@@ -284,7 +296,9 @@ async def test_lookup_player_distinguishes_found_not_found_and_unavailable(
 async def test_fetch_game_background_prefers_hero_falls_back_to_header_and_caches(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+    )
 
     requested_urls: list[str] = []
     hero_payload = b"hero-v1"
@@ -446,7 +460,10 @@ async def test_fetch_scene_avatar_caches_with_ttl_and_falls_back_to_default(
 async def test_get_owned_games_store_info_and_header_cache(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+        SteamAPIUnavailable,
+    )
 
     calls: list[tuple[str, dict[str, str]]] = []
 
@@ -465,14 +482,26 @@ async def test_get_owned_games_store_info_and_header_cache(
                         "response": {
                             "game_count": 2,
                             "games": [
-                                {"appid": 1245620, "name": "ELDEN RING"},
-                                {"appid": 367520, "name": "Hollow Knight"},
+                                {
+                                    "appid": 1245620,
+                                    "name": "ELDEN RING",
+                                    "playtime_forever": 3600,
+                                },
+                                {
+                                    "appid": 367520,
+                                    "name": "Hollow Knight",
+                                    "playtime_forever": True,
+                                },
                             ],
                         }
                     },
                 )
             if sid == "2":
                 return httpx.Response(200, json={"response": {"game_count": 0}})
+            if sid == "4":
+                return httpx.Response(503)
+            if sid == "5":
+                return httpx.Response(200, json={"unexpected": True})
             return httpx.Response(200, json={"response": {}})
 
         if "appdetails" in url:
@@ -518,21 +547,28 @@ async def test_get_owned_games_store_info_and_header_cache(
 
     _mock_http(monkeypatch, handler)
     client = SteamAPIClient(
-        api_keys=["bad-key", "good-key"], cache_dir=tmp_path, cache_ttl=10
+        api_keys=["bad-key", "good-key"],
+        cache_dir=tmp_path,
+        cache_ttl=10,
+        max_retries=0,
     )
     try:
         # 正常游戏库（含 Key 轮换）且固定传 include_played_free_games=1
         owned = await client.get_owned_games("1")
         assert owned is not None
-        assert [(g.app_id, g.name) for g in owned] == [
-            ("1245620", "ELDEN RING"),
-            ("367520", "Hollow Knight"),
+        assert [(g.app_id, g.name, g.playtime_forever) for g in owned] == [
+            ("1245620", "ELDEN RING", 3600),
+            ("367520", "Hollow Knight", 0),
         ]
         assert calls[-1][1]["include_played_free_games"] == "1"
 
-        # 公开 0 款返回空列表；私密库返回 None
+        # 公开 0 款返回空列表；私密库返回 None；HTTP 失败或异常结构抛出 SteamAPIUnavailable
         assert await client.get_owned_games("2") == []
         assert await client.get_owned_games("3") is None
+        with pytest.raises(SteamAPIUnavailable):
+            await client.get_owned_games("4")
+        with pytest.raises(SteamAPIUnavailable):
+            await client.get_owned_games("5")
 
         # appdetails 解析与内存缓存去重
         before_store = len(calls)
@@ -556,5 +592,125 @@ async def test_get_owned_games_store_info_and_header_cache(
         assert (tmp_path / "game_header_1245620.jpg").read_bytes() == b"elden-header"
         assert await client.fetch_game_header("404040") is None
         assert (tmp_path / "game_header_404040_none").exists()
+    finally:
+        await client.aclose()
+
+
+async def test_fetch_game_portrait_fallback_chain_and_perfect_games_batching(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+    )
+
+    portrait_urls: list[str] = []
+    ach_batches: list[list[str]] = []
+    fail_second_batch = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "GetTopAchievementsForGames" in url:
+            params = dict(request.url.params)
+            assert params.get("max_achievements") == "5000"
+            batch = [
+                v
+                for k, v in sorted(
+                    ((k, v) for k, v in params.items() if k.startswith("appids[")),
+                    key=lambda item: int(item[0].split("[")[1].rstrip("]")),
+                )
+            ]
+            ach_batches.append(batch)
+            if fail_second_batch and "26" in batch:
+                return httpx.Response(503)
+            games_resp: list[dict[str, object]] = []
+            for app_id in batch:
+                if app_id in {"730", "26"}:
+                    games_resp.append(
+                        {
+                            "appid": int(app_id),
+                            "total_achievements": 2,
+                            "achievements": [{"name": "a1"}, {"name": "a2"}],
+                        }
+                    )
+                elif app_id == "100":
+                    games_resp.append(
+                        {
+                            "appid": 100,
+                            "total_achievements": 10,
+                            "achievements": [{"name": "a1"}],
+                        }
+                    )
+                elif app_id == "200":
+                    games_resp.append(
+                        {
+                            "appid": 200,
+                            "total_achievements": 0,
+                            "achievements": [],
+                        }
+                    )
+            return httpx.Response(200, json={"response": {"games": games_resp}})
+
+        portrait_urls.append(url)
+        if "/730/library_600x900_schinese.jpg" in url:
+            return httpx.Response(200, content=b"cs2-sc-portrait")
+        if "/1245620/library_600x900.jpg" in url:
+            return httpx.Response(200, content=b"er-en-portrait")
+        if "/400/header.jpg" in url:
+            return httpx.Response(200, content=b"portal-header")
+        if "/888/" in url:
+            raise httpx.ConnectError("offline")
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path, cache_ttl=10)
+    try:
+        # 1. 简中竖版优先命中 -> 通用竖版降级 -> header.jpg 降级 -> 全 404 写空标记
+        assert await client.fetch_game_portrait("730") == b"cs2-sc-portrait"
+        assert (tmp_path / "game_portrait_730.jpg").read_bytes() == b"cs2-sc-portrait"
+        assert portrait_urls == [
+            "https://cdn.akamai.steamstatic.com/steam/apps/730/library_600x900_schinese.jpg"
+        ]
+
+        assert await client.fetch_game_portrait("1245620") == b"er-en-portrait"
+        assert portrait_urls[-2:] == [
+            "https://cdn.akamai.steamstatic.com/steam/apps/1245620/library_600x900_schinese.jpg",
+            "https://cdn.akamai.steamstatic.com/steam/apps/1245620/library_600x900.jpg",
+        ]
+
+        assert await client.fetch_game_portrait("400") == b"portal-header"
+        assert portrait_urls[-3:] == [
+            "https://cdn.akamai.steamstatic.com/steam/apps/400/library_600x900_schinese.jpg",
+            "https://cdn.akamai.steamstatic.com/steam/apps/400/library_600x900.jpg",
+            "https://cdn.akamai.steamstatic.com/steam/apps/400/header.jpg",
+        ]
+
+        assert await client.fetch_game_portrait("999") is None
+        assert (tmp_path / "game_portrait_999_none").exists()
+        count_after_none = len(portrait_urls)
+        assert await client.fetch_game_portrait("999") is None
+        assert len(portrait_urls) == count_after_none
+
+        # 网络异常不写空标记
+        assert await client.fetch_game_portrait("888") is None
+        assert not (tmp_path / "game_portrait_888_none").exists()
+
+        # 2. 全成就分批查询（27 款分为 25 + 2）、局部失败优雅降级且不污染缓存
+        ids = ["730", "100", "200", *[str(i) for i in range(1, 27)]]
+        fail_second_batch = True
+        first_perfect = await client.get_perfect_game_ids("76561198000000001", ids)
+        assert first_perfect == {"730"}
+        assert [len(b) for b in ach_batches] == [25, 4]
+
+        # 恢复正常后再查：首批 25 款命中内存缓存，仅重查之前失败的 4 款并拿到 26
+        fail_second_batch = False
+        second_perfect = await client.get_perfect_game_ids("76561198000000001", ids)
+        assert second_perfect == {"730", "26"}
+        assert len(ach_batches) == 3
+        assert len(ach_batches[-1]) == 4
+
+        # 全部命中缓存，不再发任何请求
+        third_perfect = await client.get_perfect_game_ids("76561198000000001", ids)
+        assert third_perfect == {"730", "26"}
+        assert len(ach_batches) == 3
     finally:
         await client.aclose()
