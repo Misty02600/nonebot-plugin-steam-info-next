@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from html import unescape
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 import anyio
 import httpx
@@ -50,6 +50,8 @@ STEAM_CURRENT_PLAYERS_URL = (
 ITAD_LOOKUP_URL = "https://api.isthereanydeal.com/games/lookup/v1"
 ITAD_OVERVIEW_URL = "https://api.isthereanydeal.com/games/overview/v2"
 ITAD_HISTORY_URL = "https://api.isthereanydeal.com/games/history/v2"
+ZH_WIKIPEDIA_API_URL = "https://zh.wikipedia.org/w/api.php"
+WIKIDATA_API_URL = "https://www.wikidata.org/w/api.php"
 STEAM_GAME_HERO_URL = (
     "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
 )
@@ -69,11 +71,53 @@ _ITAD_UUID_FAIL_TTL = 600.0
 _ITAD_PRICE_TTL = 3600.0
 _ITAD_PRICE_FAIL_TTL = 300.0
 _ITAD_STEAM_SHOP_ID = "61"
+_WIKI_USER_AGENT = "nonebot-plugin-steam-info-next/1.0"
+_WIKI_SEARCH_TTL = 86400.0 * 7
+_WIKI_SEARCH_FAIL_TTL = 600.0
 _PERFECT_GAME_TTL = 600.0
 _ACHIEVEMENTS_BATCH_SIZE = 25
 _ACHIEVEMENTS_MAX_PER_GAME = "5000"
 _DEFAULT_TIMEOUT = httpx.Timeout(15.0)
 _MAX_ASSET_CONCURRENCY = 4
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+
+class _MissingType:
+    """区分缓存未命中与显式缓存 None/False 的内部哨兵类型。"""
+
+
+_MISSING = _MissingType()
+
+
+class _TTLCache(Generic[_K, _V]):
+    """轻量进程内 TTL 缓存，写入超限时优先清理过期项，仍满时淘汰最旧项。"""
+
+    def __init__(self, maxsize: int = 512) -> None:
+        self._maxsize = max(1, maxsize)
+        self._entries: dict[_K, tuple[float, _V]] = {}
+
+    def get(self, key: _K) -> _V | _MissingType:
+        entry = self._entries.get(key)
+        if entry is None:
+            return _MISSING
+        if entry[0] <= time.monotonic():
+            self._entries.pop(key, None)
+            return _MISSING
+        return entry[1]
+
+    def set(self, key: _K, value: _V, ttl: float) -> None:
+        now = time.monotonic()
+        if key in self._entries:
+            del self._entries[key]
+        elif len(self._entries) >= self._maxsize:
+            expired = [k for k, (exp, _) in self._entries.items() if exp <= now]
+            for k in expired:
+                self._entries.pop(k, None)
+            if len(self._entries) >= self._maxsize:
+                self._entries.pop(next(iter(self._entries)), None)
+        self._entries[key] = (now + ttl, value)
 
 
 class SteamAPIUnavailable(Exception):
@@ -270,10 +314,17 @@ class SteamAPIClient:
         )
         self._http: httpx.AsyncClient | None = None
         self._asset_semaphore = asyncio.Semaphore(_MAX_ASSET_CONCURRENCY)
-        self._store_app_cache: dict[str, tuple[float, StoreAppInfo | None]] = {}
-        self._perfect_game_cache: dict[tuple[str, str], tuple[float, bool]] = {}
-        self._itad_uuid_cache: dict[str, tuple[float, str | None]] = {}
-        self._itad_history_cache: dict[str, tuple[float, StorePriceHistory | None]] = {}
+        self._store_app_cache: _TTLCache[str, StoreAppInfo | None] = _TTLCache(
+            maxsize=512
+        )
+        self._perfect_game_cache: _TTLCache[tuple[str, str], bool] = _TTLCache(
+            maxsize=2048
+        )
+        self._itad_uuid_cache: _TTLCache[str, str | None] = _TTLCache(maxsize=1024)
+        self._itad_history_cache: _TTLCache[str, StorePriceHistory | None] = _TTLCache(
+            maxsize=512
+        )
+        self._wiki_search_cache: _TTLCache[str, str | None] = _TTLCache(maxsize=512)
         self._default_avatar = (ICONS_DIR / "unknown_avatar.jpg").read_bytes()
         self._default_achievement = (
             ICONS_DIR / "default_achievement_image.png"
@@ -431,13 +482,12 @@ class SteamAPIClient:
         if not cleaned_ids:
             return set()
 
-        now = time.monotonic()
         perfect_ids: set[str] = set()
         uncached: list[str] = []
         for app_id in cleaned_ids:
             cached = self._perfect_game_cache.get((steam_id, app_id))
-            if cached is not None and cached[0] > now:
-                if cached[1]:
+            if not isinstance(cached, _MissingType):
+                if cached:
                     perfect_ids.add(app_id)
             else:
                 uncached.append(app_id)
@@ -487,11 +537,11 @@ class SteamAPIClient:
                 ):
                     batch_perfect.add(app_id)
 
-            expires_at = time.monotonic() + _PERFECT_GAME_TTL
             for app_id in batch:
-                self._perfect_game_cache[(steam_id, app_id)] = (
-                    expires_at,
+                self._perfect_game_cache.set(
+                    (steam_id, app_id),
                     app_id in batch_perfect,
+                    _PERFECT_GAME_TTL,
                 )
             return batch_perfect
 
@@ -518,10 +568,9 @@ class SteamAPIClient:
         if not cleaned or not (cleaned.isascii() and cleaned.isdecimal()):
             return None
 
-        now = time.monotonic()
         cached = self._store_app_cache.get(cleaned)
-        if cached is not None and cached[0] > now:
-            return cached[1]
+        if not isinstance(cached, _MissingType):
+            return cached
 
         try:
             async with self._asset_semaphore:
@@ -530,12 +579,12 @@ class SteamAPIClient:
                     params={"appids": cleaned, "cc": "cn", "l": "schinese"},
                 )
             if response.status_code != 200:
-                self._store_app_cache[cleaned] = (now + _STORE_INFO_FAIL_TTL, None)
+                self._store_app_cache.set(cleaned, None, _STORE_INFO_FAIL_TTL)
                 return None
             payload = response.json()
         except Exception as exc:
             logger.debug(f"查询 Steam 商店应用 {cleaned} 信息失败: {exc!r}")
-            self._store_app_cache[cleaned] = (now + _STORE_INFO_FAIL_TTL, None)
+            self._store_app_cache.set(cleaned, None, _STORE_INFO_FAIL_TTL)
             return None
 
         entry = payload.get(cleaned) if isinstance(payload, dict) else None
@@ -545,7 +594,7 @@ class SteamAPIClient:
             else None
         )
         if not isinstance(data, dict):
-            self._store_app_cache[cleaned] = (now + _STORE_INFO_FAIL_TTL, None)
+            self._store_app_cache.set(cleaned, None, _STORE_INFO_FAIL_TTL)
             return None
 
         raw_type = data.get("type")
@@ -584,14 +633,14 @@ class SteamAPIClient:
             initial_price=initial_price,
             final_price=final_price,
         )
-        self._store_app_cache[cleaned] = (now + _STORE_INFO_TTL, info)
+        self._store_app_cache.set(cleaned, info, _STORE_INFO_TTL)
         return info
 
     async def search_store_game(self, term: str) -> str | None:
-        """按游戏名检索 Steam 商店，返回最匹配的首个有效游戏 AppID；无匹配返回 None。
+        """按游戏名检索 Steam 商店，优先官方精确名匹配，空结果时走中文维基/Wikidata P1733 兜底。
 
         Raises:
-            SteamAPIUnavailable: 商店搜索接口网络异常、非 200 或返回非法 JSON。
+            SteamAPIUnavailable: Steam 商店搜索接口网络异常、非 200 或返回非法 JSON。
         """
         cleaned = " ".join(term.split())
         if not cleaned:
@@ -614,25 +663,166 @@ class SteamAPIClient:
 
         if not isinstance(payload, dict):
             raise SteamAPIUnavailable("Steam 商店搜索返回结构异常")
+
+        normalized_query = cleaned.casefold()
+        first_app_id: str | None = None
+        fallback_id: str | None = None
         items = payload.get("items")
-        if not isinstance(items, list):
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                raw_id = item.get("id")
+                if isinstance(raw_id, bool) or raw_id is None:
+                    continue
+                app_id = str(raw_id).strip()
+                if not (app_id.isascii() and app_id.isdecimal() and int(app_id) > 0):
+                    continue
+                if item.get("type") == "app":
+                    raw_name = item.get("name")
+                    if (
+                        isinstance(raw_name, str)
+                        and " ".join(raw_name.split()).casefold() == normalized_query
+                    ):
+                        return app_id
+                    if first_app_id is None:
+                        first_app_id = app_id
+                elif fallback_id is None:
+                    fallback_id = app_id
+
+        matched = first_app_id or fallback_id
+        if matched is not None:
+            return matched
+        return await self._search_wikidata_steam_app_id(cleaned)
+
+    async def _search_wikidata_steam_app_id(self, cleaned: str) -> str | None:
+        """经中文维基搜索词条 QID 再查 Wikidata P1733（Steam AppID）；任何异常静默返回 None。"""
+        cache_key = cleaned.casefold()
+        cached = self._wiki_search_cache.get(cache_key)
+        if not isinstance(cached, _MissingType):
+            return cached
+
+        headers = {"User-Agent": _WIKI_USER_AGENT}
+        try:
+            async with self._asset_semaphore:
+                wiki_resp = await self._get_http().get(
+                    ZH_WIKIPEDIA_API_URL,
+                    params={
+                        "action": "query",
+                        "generator": "search",
+                        "gsrsearch": cleaned,
+                        "gsrlimit": "5",
+                        "prop": "pageprops",
+                        "ppprop": "wikibase_item",
+                        "format": "json",
+                    },
+                    headers=headers,
+                )
+            if wiki_resp.status_code != 200 or not wiki_resp.content:
+                self._wiki_search_cache.set(cache_key, None, _WIKI_SEARCH_FAIL_TTL)
+                return None
+            wiki_payload = wiki_resp.json()
+        except Exception as exc:
+            logger.debug(f"中文维基兜底搜索({cleaned})失败: {exc!r}")
+            self._wiki_search_cache.set(cache_key, None, _WIKI_SEARCH_FAIL_TTL)
             return None
 
-        fallback_id: str | None = None
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            raw_id = item.get("id")
-            if isinstance(raw_id, bool) or raw_id is None:
-                continue
-            app_id = str(raw_id).strip()
-            if not (app_id.isascii() and app_id.isdecimal() and int(app_id) > 0):
-                continue
-            if item.get("type") == "app":
-                return app_id
-            if fallback_id is None:
-                fallback_id = app_id
-        return fallback_id
+        raw_pages = (
+            wiki_payload.get("query", {}).get("pages")
+            if isinstance(wiki_payload, dict)
+            and isinstance(wiki_payload.get("query"), dict)
+            else None
+        )
+        page_entries: list[dict[str, Any]] = []
+        if isinstance(raw_pages, dict):
+            page_entries = [p for p in raw_pages.values() if isinstance(p, dict)]
+        elif isinstance(raw_pages, list):
+            page_entries = [p for p in raw_pages if isinstance(p, dict)]
+
+        page_entries.sort(
+            key=lambda p: (
+                p["index"]
+                if isinstance(p.get("index"), int)
+                and not isinstance(p.get("index"), bool)
+                else 999999
+            )
+        )
+        qids: list[str] = []
+        for page in page_entries:
+            props = page.get("pageprops")
+            qid = props.get("wikibase_item") if isinstance(props, dict) else None
+            if (
+                isinstance(qid, str)
+                and (stripped := qid.strip())
+                and stripped not in qids
+            ):
+                qids.append(stripped)
+        if not qids:
+            self._wiki_search_cache.set(cache_key, None, _WIKI_SEARCH_FAIL_TTL)
+            return None
+
+        try:
+            async with self._asset_semaphore:
+                wd_resp = await self._get_http().get(
+                    WIKIDATA_API_URL,
+                    params={
+                        "action": "wbgetentities",
+                        "ids": "|".join(qids),
+                        "props": "claims",
+                        "format": "json",
+                    },
+                    headers=headers,
+                )
+            if wd_resp.status_code != 200 or not wd_resp.content:
+                self._wiki_search_cache.set(cache_key, None, _WIKI_SEARCH_FAIL_TTL)
+                return None
+            wd_payload = wd_resp.json()
+        except Exception as exc:
+            logger.debug(f"Wikidata P1733 兜底查询({qids})失败: {exc!r}")
+            self._wiki_search_cache.set(cache_key, None, _WIKI_SEARCH_FAIL_TTL)
+            return None
+
+        entities = wd_payload.get("entities") if isinstance(wd_payload, dict) else None
+        if isinstance(entities, dict):
+            for qid in qids:
+                entity = entities.get(qid)
+                claims = entity.get("claims") if isinstance(entity, dict) else None
+                p1733 = claims.get("P1733") if isinstance(claims, dict) else None
+                if not isinstance(p1733, list):
+                    continue
+                ranked_claims = sorted(
+                    (
+                        c
+                        for c in p1733
+                        if isinstance(c, dict) and c.get("rank") != "deprecated"
+                    ),
+                    key=lambda c: 0 if c.get("rank") == "preferred" else 1,
+                )
+                for claim in ranked_claims:
+                    mainsnak = claim.get("mainsnak")
+                    datavalue = (
+                        mainsnak.get("datavalue")
+                        if isinstance(mainsnak, dict)
+                        else None
+                    )
+                    raw_val = (
+                        datavalue.get("value") if isinstance(datavalue, dict) else None
+                    )
+                    if isinstance(raw_val, bool) or raw_val is None:
+                        continue
+                    candidate = str(raw_val).strip()
+                    if (
+                        candidate.isascii()
+                        and candidate.isdecimal()
+                        and int(candidate) > 0
+                    ):
+                        self._wiki_search_cache.set(
+                            cache_key, candidate, _WIKI_SEARCH_TTL
+                        )
+                        return candidate
+
+        self._wiki_search_cache.set(cache_key, None, _WIKI_SEARCH_FAIL_TTL)
+        return None
 
     async def _fetch_appdetails_raw(self, app_id: str) -> dict[str, Any] | None:
         try:
@@ -707,10 +897,9 @@ class SteamAPIClient:
 
     async def _lookup_itad_uuid(self, app_id: str, api_key: str) -> str | None:
         """按 Steam AppID 解析 ITAD 游戏 UUID（带长 TTL 进程内缓存）。"""
-        now = time.monotonic()
         cached = self._itad_uuid_cache.get(app_id)
-        if cached is not None and cached[0] > now:
-            return cached[1]
+        if not isinstance(cached, _MissingType):
+            return cached
 
         try:
             async with self._asset_semaphore:
@@ -719,12 +908,12 @@ class SteamAPIClient:
                     params={"appid": app_id, "key": api_key},
                 )
             if response.status_code != 200:
-                self._itad_uuid_cache[app_id] = (now + _ITAD_UUID_FAIL_TTL, None)
+                self._itad_uuid_cache.set(app_id, None, _ITAD_UUID_FAIL_TTL)
                 return None
             payload = response.json()
         except Exception as exc:
             logger.debug(f"请求 ITAD lookup({app_id}) 失败: {exc!r}")
-            self._itad_uuid_cache[app_id] = (now + _ITAD_UUID_FAIL_TTL, None)
+            self._itad_uuid_cache.set(app_id, None, _ITAD_UUID_FAIL_TTL)
             return None
 
         game = (
@@ -735,10 +924,10 @@ class SteamAPIClient:
         uuid = game.get("id") if isinstance(game, dict) else None
         if isinstance(uuid, str) and uuid.strip():
             cleaned_uuid = uuid.strip()
-            self._itad_uuid_cache[app_id] = (now + _ITAD_UUID_TTL, cleaned_uuid)
+            self._itad_uuid_cache.set(app_id, cleaned_uuid, _ITAD_UUID_TTL)
             return cleaned_uuid
 
-        self._itad_uuid_cache[app_id] = (now + _ITAD_UUID_FAIL_TTL, None)
+        self._itad_uuid_cache.set(app_id, None, _ITAD_UUID_FAIL_TTL)
         return None
 
     async def _fetch_itad_price_history(self, app_id: str) -> StorePriceHistory | None:
@@ -747,10 +936,9 @@ class SteamAPIClient:
         if not api_key:
             return None
 
-        now = time.monotonic()
         cached = self._itad_history_cache.get(app_id)
-        if cached is not None and cached[0] > now:
-            return cached[1]
+        if not isinstance(cached, _MissingType):
+            return cached
 
         uuid = await self._lookup_itad_uuid(app_id, api_key)
         if uuid is None:
@@ -854,7 +1042,7 @@ class SteamAPIClient:
             for ts, price_val in sorted(by_ts.items())
         )
         if lowest_price is None and not points:
-            self._itad_history_cache[app_id] = (now + _ITAD_PRICE_FAIL_TTL, None)
+            self._itad_history_cache.set(app_id, None, _ITAD_PRICE_FAIL_TTL)
             return None
 
         history = StorePriceHistory(
@@ -863,7 +1051,7 @@ class SteamAPIClient:
             regular_price=regular_price,
             points=points,
         )
-        self._itad_history_cache[app_id] = (now + _ITAD_PRICE_TTL, history)
+        self._itad_history_cache.set(app_id, history, _ITAD_PRICE_TTL)
         return history
 
     async def fetch_store_game_detail(self, app_id: str) -> StoreGameDetail | None:

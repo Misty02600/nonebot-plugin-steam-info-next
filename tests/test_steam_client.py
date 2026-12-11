@@ -939,3 +939,212 @@ async def test_store_search_detail_and_itad_caching_and_degradation(
     finally:
         await client.aclose()
         await client_no_itad.aclose()
+
+
+async def test_search_store_game_exact_name_priority_and_wikidata_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+        SteamAPIUnavailable,
+    )
+
+    wiki_calls: list[tuple[str, str]] = []
+    wd_calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        params = dict(request.url.params)
+        if "storesearch" in url:
+            term = params.get("term", "")
+            if term == "双人成行":
+                return httpx.Response(
+                    200,
+                    json={
+                        "total": 2,
+                        "items": [
+                            {"type": "app", "id": 999999, "name": "双人成行2"},
+                            {"type": "app", "id": 1426210, "name": "双人成行"},
+                        ],
+                    },
+                )
+            if term == "hollow knight":
+                return httpx.Response(
+                    200,
+                    json={
+                        "total": 2,
+                        "items": [
+                            {
+                                "type": "app",
+                                "id": 1030300,
+                                "name": "Hollow Knight: Silksong",
+                            },
+                            {"type": "app", "id": 367520, "name": "Hollow   Knight"},
+                        ],
+                    },
+                )
+            if term == "SteamDown":
+                return httpx.Response(503)
+            return httpx.Response(200, json={"total": 0, "items": []})
+
+        if "zh.wikipedia.org" in url:
+            ua = request.headers.get("User-Agent", "")
+            gsr = params.get("gsrsearch", "")
+            wiki_calls.append((gsr, ua))
+            if gsr == "老头环":
+                return httpx.Response(
+                    200,
+                    json={
+                        "query": {
+                            "pages": {
+                                "200": {
+                                    "pageid": 200,
+                                    "index": 2,
+                                    "pageprops": {"wikibase_item": "Q222"},
+                                },
+                                "100": {
+                                    "pageid": 100,
+                                    "index": 1,
+                                    "pageprops": {"wikibase_item": "Q64513615"},
+                                },
+                            }
+                        }
+                    },
+                )
+            if gsr == "WikiEmpty":
+                return httpx.Response(200, content=b"")
+            if gsr == "Wiki429":
+                return httpx.Response(429)
+            if gsr == "WikiErr":
+                raise httpx.ConnectError("wiki offline")
+            if gsr == "WdFail":
+                return httpx.Response(
+                    200,
+                    json={
+                        "query": {
+                            "pages": {
+                                "1": {
+                                    "index": 1,
+                                    "pageprops": {"wikibase_item": "Q999"},
+                                }
+                            }
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"query": {"pages": {}}})
+
+        if "www.wikidata.org" in url:
+            ua = request.headers.get("User-Agent", "")
+            ids = params.get("ids", "")
+            wd_calls.append((ids, ua))
+            if ids == "Q64513615|Q222":
+                return httpx.Response(
+                    200,
+                    json={
+                        "entities": {
+                            "Q64513615": {
+                                "claims": {
+                                    "P1733": [
+                                        {
+                                            "rank": "deprecated",
+                                            "mainsnak": {
+                                                "datavalue": {"value": "111111"}
+                                            },
+                                        },
+                                        {
+                                            "rank": "normal",
+                                            "mainsnak": {
+                                                "datavalue": {"value": "1245620"}
+                                            },
+                                        },
+                                    ]
+                                }
+                            },
+                            "Q222": {
+                                "claims": {
+                                    "P1733": [
+                                        {
+                                            "rank": "normal",
+                                            "mainsnak": {
+                                                "datavalue": {"value": "999999"}
+                                            },
+                                        }
+                                    ]
+                                }
+                            },
+                        }
+                    },
+                )
+            if ids == "Q999":
+                raise httpx.ConnectError("wikidata offline")
+            return httpx.Response(200, json={"entities": {}})
+
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"])
+    try:
+        # 1. Steam 官方列表中精确名排在非精确项后，优先命中精确项且不触发维基兜底
+        assert await client.search_store_game("  双人成行  ") == "1426210"
+        assert await client.search_store_game("hollow knight") == "367520"
+        assert wiki_calls == []
+
+        # 2. Steam 官方返回空列表时触发中文维基 -> Wikidata P1733（按 index 升序）并带规范 UA
+        assert await client.search_store_game("老头环") == "1245620"
+        assert wiki_calls == [("老头环", "nonebot-plugin-steam-info-next/1.0")]
+        assert wd_calls == [("Q64513615|Q222", "nonebot-plugin-steam-info-next/1.0")]
+
+        # 再次查同词命中内存缓存，不再请求维基与 Wikidata
+        assert await client.search_store_game("  老头环 ") == "1245620"
+        assert len(wiki_calls) == 1
+        assert len(wd_calls) == 1
+
+        # 3. 维基 / Wikidata 返回空体、429 或网络异常时静默返回 None，不抛 SteamAPIUnavailable
+        assert await client.search_store_game("WikiEmpty") is None
+        assert await client.search_store_game("Wiki429") is None
+        assert await client.search_store_game("WikiErr") is None
+        assert await client.search_store_game("WdFail") is None
+
+        # 4. Steam 官方自身异常仍正常抛出 SteamAPIUnavailable，且不触发维基兜底
+        before_wiki = len(wiki_calls)
+        with pytest.raises(SteamAPIUnavailable):
+            await client.search_store_game("SteamDown")
+        assert len(wiki_calls) == before_wiki
+    finally:
+        await client.aclose()
+
+
+def test_ttl_cache_distinguishes_falsy_values_expires_and_evicts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nonebot_plugin_steam_info_next.infra import steam_client as sc
+
+    clock = [100.0]
+    monkeypatch.setattr(sc.time, "monotonic", lambda: clock[0])
+
+    cache: sc._TTLCache[str, bool | None] = sc._TTLCache(maxsize=2)
+    assert cache.get("missing") is sc._MISSING
+
+    # 显式缓存 None 与 False 均视为命中，不与 _MISSING 混淆
+    cache.set("none_key", None, ttl=10.0)
+    cache.set("false_key", False, ttl=30.0)
+    assert cache.get("none_key") is None
+    assert cache.get("false_key") is False
+
+    # 满容量写入新项时优先清理已过期项，保留未过期项
+    clock[0] = 115.0
+    cache.set("fresh_key", True, ttl=20.0)
+    assert cache.get("none_key") is sc._MISSING
+    assert cache.get("false_key") is False
+    assert cache.get("fresh_key") is True
+
+    # 均未过期且已满时淘汰最旧写入项（false_key）
+    cache.set("newest_key", True, ttl=20.0)
+    assert cache.get("false_key") is sc._MISSING
+    assert cache.get("fresh_key") is True
+    assert cache.get("newest_key") is True
+
+    # 超过 TTL 后读取返回 _MISSING 并顺手删除过期条目
+    clock[0] = 140.0
+    assert cache.get("fresh_key") is sc._MISSING
+    assert "fresh_key" not in cache._entries
