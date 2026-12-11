@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from arclet.alconna import Alconna, AllParam, Args, CommandMeta, Subcommand
+from nonebot import on_message
 from nonebot.adapters import Bot, Event
+from nonebot.rule import Rule
 from nonebot.typing import T_State
 from nonebot_plugin_alconna import Arparma, At, CommandResult, on_alconna
 from nonebot_plugin_alconna.consts import ALCONNA_RESULT
+
+from ...utils import extract_store_app_id
 
 
 def _single_subcommand(state: T_State) -> bool:
@@ -27,6 +31,13 @@ async def _is_library_view(
 ) -> bool:
     """仅在未命中 library 下的嵌套子命令时放行查看。"""
     return not result.find("library.on") and not result.find("library.off")
+
+
+async def _is_game_subcommand(
+    _event: Event, _bot: Bot, _state: T_State, result: Arparma
+) -> bool:
+    """仅在命中顶层 game 子命令时放行，避免与 ignore 的同名参数 game 冲突。"""
+    return "game" in result.subcommands
 
 
 steam_cmd = on_alconna(
@@ -59,6 +70,11 @@ steam_cmd = on_alconna(
             "wall",
             Args["target?#@用户、SteamID 或好友代码", At | str],
             help_text="查看 Steam 游玩时长拼图墙",
+        ),
+        Subcommand(
+            "game",
+            Args["query#游戏名或商店链接", AllParam],
+            help_text="查看 Steam 游戏信息与价格",
         ),
         Subcommand(
             "ignore",
@@ -103,6 +119,7 @@ steam_list_cmd = steam_cmd.dispatch("list", block=True)
 steam_check_cmd = steam_cmd.dispatch("check", block=True)
 steam_info_cmd = steam_cmd.dispatch("info", block=True)
 steam_wall_cmd = steam_cmd.dispatch("wall", block=True)
+steam_game_cmd = steam_cmd.dispatch("game", additional=_is_game_subcommand, block=True)
 steam_ignore_cmd = steam_cmd.dispatch("ignore", additional=_is_ignore_view, block=True)
 steam_ignore_add_cmd = steam_cmd.dispatch("ignore.add", block=True)
 steam_ignore_del_cmd = steam_cmd.dispatch("ignore.del", block=True)
@@ -113,3 +130,16 @@ steam_library_on_cmd = steam_cmd.dispatch("library.on", block=True)
 steam_library_off_cmd = steam_cmd.dispatch("library.off", block=True)
 steam_enable_cmd = steam_cmd.dispatch("enable", block=True)
 steam_disable_cmd = steam_cmd.dispatch("disable", block=True)
+
+
+def _has_store_link(event: Event) -> bool:
+    """匹配包含 Steam 商店游戏链接的群聊/频道消息。"""
+    return extract_store_app_id(event.get_plaintext()) is not None
+
+
+# 优先级低于 steam_cmd(priority=10) 且 steam_game_cmd 启用 block=True，避免主动命令触发双重回复。
+steam_store_link_cmd = on_message(
+    rule=Rule(_has_store_link),
+    priority=20,
+    block=False,
+)

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import calendar
+import re
 import time
 
 STEAM_ID_OFFSET = 76561197960265728
 _MAX_ACCOUNT_ID = (1 << 32) - 1
+_STEAM_STORE_APP_RE = re.compile(
+    r"(?:https?://)?store\.steampowered\.com/app/(\d+)", re.IGNORECASE
+)
 
 
 def parse_steam_id(raw: str) -> str | None:
@@ -25,6 +29,15 @@ def parse_steam_id(raw: str) -> str | None:
 def to_friend_code(steam_id: str) -> str:
     """将 64 位 Steam ID 转换为短好友代码字符串。"""
     return str(int(steam_id) - STEAM_ID_OFFSET)
+
+
+def extract_store_app_id(text: str) -> str | None:
+    """从文本中提取首个 Steam 商店链接的 AppID。"""
+    match = _STEAM_STORE_APP_RE.search(text)
+    if match is None:
+        return None
+    app_id = match.group(1)
+    return app_id if int(app_id) > 0 else None
 
 
 def format_duration(seconds: float) -> str:

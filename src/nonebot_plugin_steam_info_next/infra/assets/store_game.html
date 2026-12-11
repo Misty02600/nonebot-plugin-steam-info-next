@@ -1,0 +1,111 @@
+<div class="store-card">
+  <div class="store-hero-wrap">
+    <img class="store-hero-img" src="{{ header_src }}" alt="" />
+  </div>
+
+  <div class="store-price-banner">
+    <div class="store-price-left">
+      <div class="store-price-now {{ price_class }}">{{ price_text }}</div>
+      {% if discount_percent > 0 %}
+      {% if initial_price %}
+      <div class="store-price-old">{{ initial_price }}</div>
+      {% endif %}
+      <div class="store-discount-pill">-{{ discount_percent }}%</div>
+      {% endif %}
+    </div>
+    {% if hist_badge or discount_end %}
+    <div class="store-price-right">
+      {% if hist_badge %}
+      <div class="store-hist-badge{% if hist_badge_new %} store-hist-badge-new{% endif %}">{{ hist_badge }}</div>
+      {% endif %}
+      {% if discount_end %}
+      <div class="store-discount-end">{{ discount_end }}</div>
+      {% endif %}
+    </div>
+    {% endif %}
+  </div>
+
+  <div class="store-body">
+    <div class="store-title-block">
+      <div class="store-game-title">{{ name }}</div>
+      {% if developer or release_date %}
+      <div class="store-meta-line">
+        {% if developer %}<span>{{ developer }}</span>{% endif %}
+        {% if developer and release_date %}<span class="store-meta-dot">•</span>{% endif %}
+        {% if release_date %}<span>{{ release_date }}</span>{% endif %}
+      </div>
+      {% endif %}
+    </div>
+
+    <div class="store-tags-stack">
+      <div class="store-feature-row">
+        <div class="store-feature-pill">
+          <span class="{% if supports_schinese %}store-feature-cn{% else %}store-feature-nocn{% endif %}">{{ cn_label }}</span>
+          {% for feat in features %}
+          <span class="store-feature-sep">|</span>
+          <span>{{ feat }}</span>
+          {% endfor %}
+        </div>
+      </div>
+      {% if genres %}
+      <div class="store-genre-row">
+        {% for genre in genres %}
+        <div class="store-genre-chip">{{ genre }}</div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+
+    <div class="store-metrics-grid">
+      {% for metric in metrics %}
+      <div class="store-metric-card">
+        <div class="store-metric-value {{ metric.value_class }}">{{ metric.value }}</div>
+        <div class="store-metric-label">{{ metric.label }}</div>
+      </div>
+      {% endfor %}
+    </div>
+
+    {% if chart_src %}
+    <div class="store-chart-panel">
+      <div class="store-chart-head">
+        <div class="store-chart-title">近 1 年 Steam 国区价格走势</div>
+        {% if chart_legend %}
+        <div class="store-chart-legend">{{ chart_legend }}</div>
+        {% endif %}
+      </div>
+      <img class="store-chart-img" src="{{ chart_src }}" alt="" />
+      <div class="store-chart-xaxis">
+        {% for lb in chart_x_labels %}
+        <span>{{ lb }}</span>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+
+    {% if short_desc %}
+    <div class="store-desc">{{ short_desc }}</div>
+    {% endif %}
+
+    {% if total_owners > 0 %}
+    <div class="store-owners-section">
+      <div class="store-owners-title">本群有 {{ total_owners }} 位群友拥有此游戏</div>
+      <div class="store-owners-grid">
+        {% for owner in owners %}
+        <div class="store-owner-item">
+          <div class="store-owner-avatar-slot">
+            <img class="store-owner-avatar{% if owner.frame_src %} store-owner-avatar-framed{% endif %}" src="{{ owner.avatar_src }}" alt="" />
+            {% if owner.frame_src %}
+            <img class="store-owner-frame" src="{{ owner.frame_src }}" alt="" />
+            {% endif %}
+          </div>
+          <span class="store-owner-name">{{ owner.name }}</span>
+        </div>
+        {% endfor %}
+        {% if owners_overflow %}
+        <div class="store-owner-more">等共 {{ total_owners }} 人</div>
+        {% endif %}
+      </div>
+    </div>
+    {% endif %}
+  </div>
+</div>

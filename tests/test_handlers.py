@@ -36,6 +36,7 @@ def _all_matchers():
         m.steam_check_cmd,
         m.steam_info_cmd,
         m.steam_wall_cmd,
+        m.steam_game_cmd,
         m.steam_ignore_cmd,
         m.steam_ignore_add_cmd,
         m.steam_ignore_del_cmd,
@@ -44,6 +45,7 @@ def _all_matchers():
         m.steam_library_off_cmd,
         m.steam_enable_cmd,
         m.steam_disable_cmd,
+        m.steam_store_link_cmd,
     ]
 
 
@@ -132,23 +134,35 @@ async def test_steam_bare_and_help_commands(app: App) -> None:
 
 
 async def test_bind_add_and_unbind_commands(
-    app: App, monkeypatch: pytest.MonkeyPatch, scene_store
+    app: App, monkeypatch: pytest.MonkeyPatch, scene_store, tmp_path
 ) -> None:
+    import asyncio
+
     from nonebot_plugin_uniref import SceneKind
 
     from nonebot_plugin_steam_info_next.bot import runtime
     from nonebot_plugin_steam_info_next.bot.handlers import bind as bind_mod
     from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
     from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIUnavailable
+    from nonebot_plugin_steam_info_next.infra.storage import OwnedGamesStore
+    from nonebot_plugin_steam_info_next.models import OwnedGame
 
     async def fake_lookup(steam_id: str):
         if steam_id == "76561197960278073":
             return _summary(steam_id, "Alice")
         return None
 
+    async def fake_get_owned(steam_id: str):
+        if steam_id == "76561197960278073":
+            return [OwnedGame("367520", "Hollow Knight")]
+        raise SteamAPIUnavailable("down")
+
+    owned_store = OwnedGamesStore(tmp_path / "owned_games.json")
     fake_client = AsyncMock()
     fake_client.lookup_player = AsyncMock(side_effect=fake_lookup)
+    fake_client.get_owned_games = AsyncMock(side_effect=fake_get_owned)
     monkeypatch.setattr(bind_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(bind_mod, "get_owned_games_store", lambda: owned_store)
     monkeypatch.setattr(bind_mod, "get_steam_client", lambda: fake_client)
     monkeypatch.setitem(
         runtime.get_availability().snapshots,
@@ -229,6 +243,10 @@ async def test_bind_add_and_unbind_commands(
     known_groups = runtime.get_availability().snapshots["OneBot V11"][SceneKind.GROUP]
     assert known_groups is not None
     assert "1001" in known_groups
+    # 等待绑定后后台静默基线任务落盘
+    if bind_mod._background_tasks:
+        await asyncio.gather(*list(bind_mod._background_tasks))
+    assert owned_store.get_known_ids("76561197960278073") == {"367520"}
 
     # 管理员追加监听号（含 API 不可用降级保存）
     fake_client.lookup_player.side_effect = SteamAPIUnavailable("down")
@@ -959,3 +977,173 @@ async def test_wall_command_targets_boundaries_and_rendering(
     assert wall_arg.total_playtime_minutes == 6000
     assert len(wall_arg.tiles) == 1
     assert wall_arg.tiles[0].is_perfect is True
+
+
+async def test_game_command_and_passive_store_link_listener(
+    app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities, tmp_path
+) -> None:
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+    from nonebot_plugin_steam_info_next.bot.handlers import query as query_mod
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIUnavailable
+    from nonebot_plugin_steam_info_next.infra.storage import OwnedGamesStore
+    from nonebot_plugin_steam_info_next.models import StoreGameDetail
+    from nonebot_plugin_steam_info_next.services import SteamInfoState
+
+    owned_store = OwnedGamesStore(tmp_path / "owned_games.json")
+    owned_store.merge_baseline("76561197960278073", ["367520"])
+    scene_store.bind(identities.qq, identities.user2, "76561197960278073")
+    steam_state = SteamInfoState()
+    steam_state.update([_summary("76561197960278073", "Alice")], now=1000)
+
+    async def fake_search(term: str) -> str | None:
+        if term == "Hollow Knight":
+            return "367520"
+        if term == "2077":
+            return "1091500"
+        if term == "NotExist":
+            return None
+        raise SteamAPIUnavailable("down")
+
+    async def fake_detail(app_id: str) -> StoreGameDetail | None:
+        if app_id in {"367520", "730", "1091500"}:
+            return StoreGameDetail(app_id=app_id, name=f"Game-{app_id}")
+        return None
+
+    fake_client = AsyncMock()
+    fake_client.search_store_game = AsyncMock(side_effect=fake_search)
+    fake_client.fetch_store_game_detail = AsyncMock(side_effect=fake_detail)
+    fake_client.fetch_game_header = AsyncMock(return_value=b"hdr")
+    fake_client.fetch_avatar = AsyncMock(return_value=b"av")
+    fake_client.fetch_avatar_frame = AsyncMock(return_value=None)
+    fake_client.get_player_summaries = AsyncMock(return_value=[])
+
+    fake_renderer = AsyncMock()
+    fake_renderer.render_store_game = AsyncMock(return_value=b"\x89PNGstore")
+
+    monkeypatch.setattr(query_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(query_mod, "get_owned_games_store", lambda: owned_store)
+    monkeypatch.setattr(query_mod, "get_steam_state", lambda: steam_state)
+    monkeypatch.setattr(query_mod, "get_steam_client", lambda: fake_client)
+    monkeypatch.setattr(query_mod, "get_renderer", lambda: fake_renderer)
+
+    # 挂载全量 matcher（同时包含 steam_game_cmd 与 steam_store_link_cmd），验证无双重回复
+    async with app.test_matcher(_all_matchers()) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        # 1. 私聊被动发链接完全静默不回复
+        private_link = fake_private_message_event_v11(
+            message=Message("看看 https://store.steampowered.com/app/367520/")
+        )
+        ctx.receive_event(bot, private_link)
+        ctx.should_finished(m.steam_store_link_cmd)
+
+        # 2. 私聊主动 steam game 受 SceneGuard 拦截提示
+        private_cmd = fake_private_message_event_v11(
+            message=Message("steam game 367520")
+        )
+        ctx.receive_event(bot, private_cmd)
+        ctx.should_call_send(
+            private_cmd, Message("暂不支持在私聊中使用该命令"), result=None
+        )
+        ctx.should_finished(m.steam_game_cmd)
+
+        # 3. 主动查询：按带空格游戏名 / 纯数字游戏名(如 2077 走搜索) / 搜不到 / 搜索异常 / 详情失败 / 直接带商店链接（仅回复一次）
+        by_name = fake_group_message_event_v11(
+            message=Message("steam game Hollow Knight"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, by_name)
+        _expect_group_session(ctx, 1001, 42)
+        ctx.should_call_send(
+            by_name, Message(MessageSegment.image(b"\x89PNGstore")), result=None
+        )
+        ctx.should_finished(m.steam_game_cmd)
+
+        by_numeric_name = fake_group_message_event_v11(
+            message=Message("steam game 2077"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, by_numeric_name)
+        ctx.should_call_send(
+            by_numeric_name, Message(MessageSegment.image(b"\x89PNGstore")), result=None
+        )
+        ctx.should_finished(m.steam_game_cmd)
+
+        not_found = fake_group_message_event_v11(
+            message=Message("steam game NotExist"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, not_found)
+        ctx.should_call_send(not_found, Message("未找到匹配的 Steam 游戏"), result=None)
+        ctx.should_finished(m.steam_game_cmd)
+
+        search_err = fake_group_message_event_v11(
+            message=Message("steam game Broken"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, search_err)
+        ctx.should_call_send(
+            search_err, Message("获取 Steam 游戏信息失败"), result=None
+        )
+        ctx.should_finished(m.steam_game_cmd)
+
+        missing_detail = fake_group_message_event_v11(
+            message=Message("steam game https://store.steampowered.com/app/99999999/"),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, missing_detail)
+        ctx.should_call_send(
+            missing_detail, Message("获取 Steam 游戏信息失败"), result=None
+        )
+        ctx.should_finished(m.steam_game_cmd)
+
+        cmd_with_link = fake_group_message_event_v11(
+            message=Message(
+                "steam game https://store.steampowered.com/app/367520/Hollow_Knight/"
+            ),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, cmd_with_link)
+        ctx.should_call_send(
+            cmd_with_link, Message(MessageSegment.image(b"\x89PNGstore")), result=None
+        )
+        ctx.should_finished(m.steam_game_cmd)
+
+        # 4. 群聊被动链接：含多个链接仅解析第 1 个，无冷却重复发照常解析，失效链接静默
+        multi_link = fake_group_message_event_v11(
+            message=Message(
+                "推荐 https://store.steampowered.com/app/730/ 和 https://store.steampowered.com/app/367520/"
+            ),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, multi_link)
+        ctx.should_call_send(
+            multi_link, Message(MessageSegment.image(b"\x89PNGstore")), result=None
+        )
+        ctx.should_finished(m.steam_store_link_cmd)
+
+        repeat_link = fake_group_message_event_v11(
+            message=Message("再看 https://store.steampowered.com/app/730/"),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, repeat_link)
+        ctx.should_call_send(
+            repeat_link, Message(MessageSegment.image(b"\x89PNGstore")), result=None
+        )
+        ctx.should_finished(m.steam_store_link_cmd)
+
+        invalid_link = fake_group_message_event_v11(
+            message=Message("失效 https://store.steampowered.com/app/99999999/"),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, invalid_link)
+        ctx.should_pass_rule(m.steam_store_link_cmd)
+
+    # 2077 走游戏名搜索命中 1091500；主动带链接仅回复一次；被动多链接仅解析第 1 个 730
+    assert [
+        call.args[0].detail.app_id
+        for call in fake_renderer.render_store_game.await_args_list
+    ] == ["367520", "1091500", "367520", "730", "730"]
+    assert fake_renderer.render_store_game.await_args_list[0].args[0].total_owners == 1

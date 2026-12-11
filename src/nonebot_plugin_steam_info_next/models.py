@@ -201,3 +201,69 @@ class PlaytimeWallData:
     grid_rows: int
     tiles: list[PlaytimeWallTile]
     avatar_frame: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PriceHistoryPoint:
+    """ITAD 历史价格走势中的单个国区时间-价格点（人民币元）。"""
+
+    timestamp: int
+    price: float
+
+
+@dataclass(frozen=True, slots=True)
+class StorePriceHistory:
+    """可选 ITAD 国区史低与近 1 年价格变动数据。"""
+
+    lowest_price: float | None = None
+    lowest_timestamp: int | None = None
+    regular_price: float | None = None
+    points: tuple[PriceHistoryPoint, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StoreGameDetail:
+    """Steam 商店游戏详情卡片的聚合元数据（appdetails + Browse + 在线 + 可选 ITAD）。"""
+
+    app_id: str
+    name: str
+    developer: str | None = None
+    release_date: str | None = None
+    coming_soon: bool = False
+    is_free: bool = False
+    discount_percent: int = 0
+    initial_price: str | None = None
+    final_price: str | None = None
+    initial_price_cents: int | None = None
+    final_price_cents: int | None = None
+    discount_end_timestamp: int | None = None
+    supports_schinese: bool = False
+    features: tuple[str, ...] = ()
+    genres: tuple[str, ...] = ()
+    short_description: str = ""
+    current_players: int | None = None
+    review_percent: int | None = None
+    review_count: int | None = None
+    review_label: str | None = None
+    schinese_review_percent: int | None = None
+    schinese_review_count: int | None = None
+    price_history: StorePriceHistory | None = None
+
+
+@dataclass(slots=True)
+class StoreGameOwnerItem:
+    """商店卡片底部「本群拥有此游戏」栏中的单名群友展示数据。"""
+
+    name: str
+    avatar: bytes
+    avatar_frame: bytes | None = None
+
+
+@dataclass(slots=True)
+class StoreGameCardData:
+    """Steam 商店游戏详情卡片的完整渲染数据。"""
+
+    detail: StoreGameDetail
+    header: bytes | None = None
+    owners: list[StoreGameOwnerItem] = field(default_factory=list)
+    total_owners: int = 0

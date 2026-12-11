@@ -19,15 +19,19 @@ from .models import (
     PlaytimeWallData,
     PlaytimeWallTile,
     StoreAppInfo,
+    StoreGameCardData,
+    StoreGameOwnerItem,
     TrackedPlayer,
 )
 from .utils import format_duration, resolve_player_status
 
 if TYPE_CHECKING:
     from .infra.steam_client import SteamAPIClient
+    from .infra.storage import OwnedGamesStore
 
 WALL_GRID_COLS = 24
 MAX_WALL_GAMES = 80
+MAX_STORE_OWNERS_DISPLAY = 12
 
 
 class SteamInfoState:
@@ -609,4 +613,75 @@ async def build_playtime_wall(
         grid_cols=WALL_GRID_COLS,
         grid_rows=grid_rows,
         tiles=tiles,
+    )
+
+
+async def build_store_game_card(
+    app_id: str,
+    scene_steam_ids: Sequence[str],
+    owned_store: OwnedGamesStore,
+    steam_state: SteamInfoState,
+    client: SteamAPIClient,
+) -> StoreGameCardData | None:
+    """聚合 Steam 商店详情、横幅封面与本群本地基线拥有者，组装商店详情卡片数据。"""
+    detail = await client.fetch_store_game_detail(app_id)
+    if detail is None:
+        return None
+
+    owner_steam_ids = [
+        sid
+        for sid in scene_steam_ids
+        if detail.app_id in owned_store.get_known_ids(sid)
+    ]
+    total_owners = len(owner_steam_ids)
+    display_ids = owner_steam_ids[:MAX_STORE_OWNERS_DISPLAY]
+
+    summary_by_id: dict[str, PlayerSummary] = {
+        tracked.summary.steam_id: tracked.summary
+        for tracked in steam_state.get_players(display_ids)
+    }
+    missing_ids = [sid for sid in display_ids if sid not in summary_by_id]
+    if missing_ids:
+        for player in await client.get_player_summaries(missing_ids):
+            summary_by_id[player.steam_id] = player
+
+    display_players = [
+        summary_by_id.get(sid)
+        or PlayerSummary(
+            steam_id=sid,
+            persona_name=sid,
+            avatar_full="",
+            avatar_hash="",
+            persona_state=0,
+        )
+        for sid in display_ids
+    ]
+
+    if display_players:
+        header, avatars, avatar_frames = await asyncio.gather(
+            client.fetch_game_header(detail.app_id),
+            asyncio.gather(*(client.fetch_avatar(p) for p in display_players)),
+            asyncio.gather(
+                *(client.fetch_avatar_frame(p.steam_id) for p in display_players)
+            ),
+        )
+        owners = [
+            StoreGameOwnerItem(
+                name=player.persona_name,
+                avatar=avatar,
+                avatar_frame=frame,
+            )
+            for player, avatar, frame in zip(
+                display_players, avatars, avatar_frames, strict=True
+            )
+        ]
+    else:
+        header = await client.fetch_game_header(detail.app_id)
+        owners = []
+
+    return StoreGameCardData(
+        detail=detail,
+        header=header,
+        owners=owners,
+        total_owners=total_owners,
     )

@@ -46,6 +46,7 @@ def get_steam_client() -> SteamAPIClient:
         batch_delay=cfg.steam_api_batch_delay,
         backoff_factor=cfg.steam_api_backoff_factor,
         cache_ttl=cfg.steam_cache_ttl,
+        itad_api_key=cfg.steam_itad_api_key,
     )
 
 

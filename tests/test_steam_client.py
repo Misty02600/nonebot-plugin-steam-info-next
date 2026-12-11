@@ -714,3 +714,228 @@ async def test_fetch_game_portrait_fallback_chain_and_perfect_games_batching(
         assert len(ach_batches) == 3
     finally:
         await client.aclose()
+
+
+async def test_store_search_detail_and_itad_caching_and_degradation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+        SteamAPIUnavailable,
+    )
+
+    itad_calls: list[str] = []
+    itad_fail_mode = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        params = dict(request.url.params)
+        if "storesearch" in url:
+            term = params.get("term")
+            if term == "Hollow Knight":
+                return httpx.Response(
+                    200,
+                    json={
+                        "total": 2,
+                        "items": [
+                            {"type": "bundle", "id": 999},
+                            {"type": "app", "id": 367520, "name": "Hollow Knight"},
+                        ],
+                    },
+                )
+            if term == "NotExist":
+                return httpx.Response(200, json={"total": 0, "items": []})
+            return httpx.Response(503)
+
+        if "appdetails" in url:
+            appid = params.get("appids", "")
+            if appid == "367520":
+                return httpx.Response(
+                    200,
+                    json={
+                        "367520": {
+                            "success": True,
+                            "data": {
+                                "name": "Hollow Knight",
+                                "developers": ["Team Cherry"],
+                                "release_date": {
+                                    "coming_soon": False,
+                                    "date": "2017 年 2 月 24 日",
+                                },
+                                "is_free": False,
+                                "supported_languages": "英语, 简体中文",
+                                "categories": [
+                                    {"description": "单人"},
+                                    {"description": "完全支持控制器"},
+                                ],
+                                "genres": [
+                                    {"description": "动作"},
+                                    {"description": "冒险"},
+                                    {"description": "独立"},
+                                ],
+                                "short_description": "<b>空洞骑士</b> 经典手绘 2D 冒险！",
+                            },
+                        }
+                    },
+                )
+            return httpx.Response(200, json={appid: {"success": False}})
+
+        if "IStoreBrowseService" in url:
+            if "367520" in params.get("input_json", ""):
+                return httpx.Response(
+                    200,
+                    json={
+                        "response": {
+                            "store_items": [
+                                {
+                                    "appid": 367520,
+                                    "name": "Hollow Knight",
+                                    "reviews": {
+                                        "summary_filtered": {
+                                            "review_count": 512364,
+                                            "percent_positive": 96,
+                                            "review_score_label": "好评如潮",
+                                        },
+                                        "summary_language_specific": {
+                                            "review_count": 115326,
+                                            "percent_positive": 95,
+                                            "review_score_label": "好评如潮",
+                                        },
+                                    },
+                                    "best_purchase_option": {
+                                        "final_price_in_cents": "2900",
+                                        "original_price_in_cents": "5800",
+                                        "formatted_final_price": "¥29.00",
+                                        "formatted_original_price": "¥58.00",
+                                        "discount_pct": 50,
+                                        "active_discounts": [
+                                            {"discount_end_date": 1899999999}
+                                        ],
+                                    },
+                                }
+                            ]
+                        }
+                    },
+                )
+            return httpx.Response(200, json={"response": {"store_items": []}})
+
+        if "GetNumberOfCurrentPlayers" in url:
+            return httpx.Response(
+                200, json={"response": {"player_count": 11020, "result": 1}}
+            )
+
+        if "isthereanydeal.com" in url:
+            itad_calls.append(url)
+            if itad_fail_mode:
+                return httpx.Response(429)
+            if "/games/lookup/v1" in url:
+                if params.get("appid") == "367520":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "found": True,
+                            "game": {"id": "uuid-hk-367520", "title": "Hollow Knight"},
+                        },
+                    )
+                return httpx.Response(200, json={"found": False})
+            if "/games/overview/v2" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "prices": [
+                            {
+                                "id": "uuid-hk-367520",
+                                "current": {
+                                    "regular": {"amount": 58.0, "amountInt": 5800}
+                                },
+                                "lowest": {
+                                    "price": {"amount": 29.0, "amountInt": 2900},
+                                    "regular": {"amount": 58.0, "amountInt": 5800},
+                                    "timestamp": "2026-06-25T10:00:00Z",
+                                },
+                            }
+                        ]
+                    },
+                )
+            if "/games/history/v2" in url:
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "timestamp": "2026-06-25T10:00:00Z",
+                            "deal": {
+                                "price": {"amount": 29.0},
+                                "regular": {"amount": 58.0},
+                                "cut": 50,
+                            },
+                        },
+                        {
+                            "timestamp": "2026-03-01T10:00:00Z",
+                            "deal": {
+                                "price": {"amount": 58.0},
+                                "regular": {"amount": 58.0},
+                                "cut": 0,
+                            },
+                        },
+                        {"timestamp": "2026-02-01T10:00:00Z", "deal": None},
+                    ],
+                )
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], itad_api_key="itad-key")
+    client_no_itad = SteamAPIClient(api_keys=["k1"])
+    try:
+        # 1. 商店搜索：优先返回 type=app，空结果返回 None，503 抛 SteamAPIUnavailable
+        assert await client.search_store_game("Hollow Knight") == "367520"
+        assert await client.search_store_game("NotExist") is None
+        with pytest.raises(SteamAPIUnavailable):
+            await client.search_store_game("Broken")
+
+        # 2. 详情聚合 + ITAD 史低与历史按时间升序排序
+        detail = await client.fetch_store_game_detail("367520")
+        assert detail is not None
+        assert detail.name == "Hollow Knight"
+        assert detail.developer == "Team Cherry"
+        assert detail.final_price == "¥29.00"
+        assert detail.initial_price == "¥58.00"
+        assert detail.discount_percent == 50
+        assert detail.supports_schinese is True
+        assert detail.features == ("单人", "手柄支持")
+        assert detail.genres == ("动作", "冒险", "独立")
+        assert detail.short_description == "空洞骑士 经典手绘 2D 冒险！"
+        assert detail.current_players == 11020
+        assert detail.review_percent == 96
+        assert detail.schinese_review_percent == 95
+        assert detail.price_history is not None
+        assert detail.price_history.lowest_price == 29.0
+        assert [p.price for p in detail.price_history.points] == [58.0, 29.0]
+        assert len(itad_calls) == 3
+
+        # 再次查询命中 ITAD 缓存，不再发 ITAD 请求
+        await client.fetch_store_game_detail("367520")
+        assert len(itad_calls) == 3
+
+        # 锁区或无效 AppID 返回 None（ITAD lookup 返回 found=false）
+        assert await client.fetch_store_game_detail("99999999") is None
+        assert len(itad_calls) == 4
+
+        # 未配置 ITAD Key 时不调用 ITAD
+        detail_no_itad = await client_no_itad.fetch_store_game_detail("367520")
+        assert detail_no_itad is not None
+        assert detail_no_itad.price_history is None
+        assert len(itad_calls) == 4
+
+        # ITAD 429 静默降级，不阻塞 Steam 详情返回
+        itad_fail_mode = True
+        client_fail_itad = SteamAPIClient(api_keys=["k1"], itad_api_key="itad-key")
+        try:
+            degraded = await client_fail_itad.fetch_store_game_detail("367520")
+            assert degraded is not None
+            assert degraded.price_history is None
+            assert degraded.name == "Hollow Knight"
+        finally:
+            await client_fail_itad.aclose()
+    finally:
+        await client.aclose()
+        await client_no_itad.aclose()

@@ -25,6 +25,7 @@ STEAM_API_KEY=["你的 Steam Web API Key"]
 # STEAM_FONT_REGULAR_PATH=fonts/MiSans-Regular.ttf
 # STEAM_FONT_LIGHT_PATH=fonts/MiSans-Light.ttf
 # STEAM_FONT_BOLD_PATH=fonts/MiSans-Bold.ttf
+# STEAM_ITAD_API_KEY=              # 可选，配置后商店卡片启用国区史低与近 1 年价格曲线
 ```
 
 ## 指令
@@ -39,6 +40,7 @@ STEAM_API_KEY=["你的 Steam Web API Key"]
 | `steam check` | 渲染当前场景好友状态总览图 | 成员 |
 | `steam info [<@用户\|SteamID\|好友代码>]` | 渲染 Steam 个人主页卡片 | 成员 |
 | `steam wall [<@用户\|SteamID\|好友代码>]` | 查看 Steam 游玩时长拼图墙 | 成员 |
+| `steam game <游戏名\|商店链接>` | 查看 Steam 游戏信息与价格 | 成员 |
 | `steam ignore [(add\|del) <游戏名\|AppID>]` | 查看或管理忽略播报的游戏列表 | 成员 / 管理员 |
 | `steam library [on\|off]` | 查看或管理新游戏入库播报开关 | 成员 / 管理员 |
 | `steam enable` | 启用当前场景 Steam 播报 | 管理员 |

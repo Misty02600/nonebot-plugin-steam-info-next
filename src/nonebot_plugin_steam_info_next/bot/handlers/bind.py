@@ -2,16 +2,49 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from nonebot.adapters import Bot, Event
+from nonebot.log import logger
 from nonebot_plugin_alconna import At, Match, UniMessage
 from nonebot_plugin_uniref import RefContext
 
 from ...infra.steam_client import SteamAPIUnavailable
 from ...models import PlayerSummary
 from ...utils import parse_steam_id
-from ..runtime import get_steam_client, get_store
+from ..runtime import get_owned_games_store, get_steam_client, get_store
 from .depends import ADMIN_PERMISSION, AdminGuard, SceneGuard
 from .matcher import steam_add_cmd, steam_bind_cmd, steam_unbind_cmd
+
+_background_tasks: set[asyncio.Task[None]] = set()
+
+
+async def _warmup_owned_games_baseline(steam_id: str) -> None:
+    """后台静默拉取并建立新绑定 Steam 账号的已拥有游戏基线。"""
+    owned_store = get_owned_games_store()
+    if owned_store.has_baseline(steam_id):
+        return
+    try:
+        games = await get_steam_client().get_owned_games(steam_id)
+    except SteamAPIUnavailable as exc:
+        logger.debug(f"后台建立 Steam 账号 {steam_id} 游戏库基线失败: {exc}")
+        return
+    except Exception as exc:
+        logger.debug(f"后台建立 Steam 账号 {steam_id} 游戏库基线异常: {exc!r}")
+        return
+    if not isinstance(games, list):
+        return
+    if owned_store.merge_baseline(steam_id, (game.app_id for game in games)):
+        owned_store.save()
+
+
+def _schedule_owned_games_warmup(steam_id: str) -> None:
+    """当目标账号尚未建立游戏库基线时，派发不阻塞回复的后台拉取任务。"""
+    if get_owned_games_store().has_baseline(steam_id):
+        return
+    task = asyncio.create_task(_warmup_owned_games_baseline(steam_id))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 async def _verify_steam_account(steam_id: str) -> tuple[PlayerSummary | None, bool]:
@@ -42,6 +75,7 @@ async def bind_handle(refs: RefContext, steam_id: Match[str]) -> None:
     if result == "occupied":
         await UniMessage("该 Steam 账号已被其他成员绑定").finish()
 
+    _schedule_owned_games_warmup(parsed_id)
     label = _format_account_label(parsed_id, player)
     suffix = "（暂无法连接 Steam API 校验，已先保存）" if api_unavailable else ""
 
@@ -65,6 +99,7 @@ async def add_watch_handle(refs: RefContext, steam_id: Match[str]) -> None:
     if result == "exists":
         await UniMessage("该 Steam 账号已添加").finish()
 
+    _schedule_owned_games_warmup(parsed_id)
     label = _format_account_label(parsed_id, player)
     suffix = "（暂无法连接 Steam API 校验，已先保存）" if api_unavailable else ""
     await UniMessage(f"已添加 Steam 账号：{label}{suffix}").finish()

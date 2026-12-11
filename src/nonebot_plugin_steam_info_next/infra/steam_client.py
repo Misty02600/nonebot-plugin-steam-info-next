@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from html import unescape
 from pathlib import Path
@@ -22,8 +23,11 @@ from ..models import (
     OwnedGame,
     PlayerProfile,
     PlayerSummary,
+    PriceHistoryPoint,
     RecentGame,
     StoreAppInfo,
+    StoreGameDetail,
+    StorePriceHistory,
 )
 from ..utils import STEAM_ID_OFFSET
 
@@ -38,6 +42,14 @@ STEAM_TOP_ACHIEVEMENTS_URL = (
     "https://api.steampowered.com/IPlayerService/GetTopAchievementsForGames/v1/"
 )
 STEAM_STORE_APPDETAILS_URL = "https://store.steampowered.com/api/appdetails"
+STEAM_STORE_SEARCH_URL = "https://store.steampowered.com/api/storesearch/"
+STEAM_STORE_BROWSE_URL = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/"
+STEAM_CURRENT_PLAYERS_URL = (
+    "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/"
+)
+ITAD_LOOKUP_URL = "https://api.isthereanydeal.com/games/lookup/v1"
+ITAD_OVERVIEW_URL = "https://api.isthereanydeal.com/games/overview/v2"
+ITAD_HISTORY_URL = "https://api.isthereanydeal.com/games/history/v2"
 STEAM_GAME_HERO_URL = (
     "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
 )
@@ -52,6 +64,11 @@ _NONE_CACHE_SUFFIX = "none"
 _GAME_CACHE_TTL_MULTIPLIER = 30
 _STORE_INFO_TTL = 3600.0
 _STORE_INFO_FAIL_TTL = 300.0
+_ITAD_UUID_TTL = 86400.0 * 7
+_ITAD_UUID_FAIL_TTL = 600.0
+_ITAD_PRICE_TTL = 3600.0
+_ITAD_PRICE_FAIL_TTL = 300.0
+_ITAD_STEAM_SHOP_ID = "61"
 _PERFECT_GAME_TTL = 600.0
 _ACHIEVEMENTS_BATCH_SIZE = 25
 _ACHIEVEMENTS_MAX_PER_GAME = "5000"
@@ -106,6 +123,118 @@ def _parse_retry_after(response: httpx.Response) -> float:
         return 60.0
 
 
+def _parse_cents(raw: object) -> int | None:
+    """解析 Steam 商店返回的分单位价格（兼容 int 与数字字符串）。"""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned.isascii() and cleaned.isdecimal():
+            return int(cleaned)
+    return None
+
+
+def _normalize_price_text(raw: object) -> str | None:
+    """规整化 Steam 价格文案（去除货币符号后的多余空格）。"""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    return re.sub(r"([¥￥])\s+", r"\1", cleaned)
+
+
+def _parse_itad_price_amount(raw: object) -> float | None:
+    """从 ITAD price 对象解析人民币元数值。"""
+    if not isinstance(raw, dict):
+        return None
+    amount = raw.get("amount")
+    if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+        return float(amount) if amount >= 0 else None
+    amount_int = raw.get("amountInt")
+    if (
+        isinstance(amount_int, int)
+        and not isinstance(amount_int, bool)
+        and amount_int >= 0
+    ):
+        return amount_int / 100.0
+    return None
+
+
+def _parse_iso_timestamp(raw: object) -> int | None:
+    """解析 ISO-8601 时间字符串为 Unix 秒级时间戳。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(dt.timestamp())
+
+
+def _extract_store_features(categories: object) -> tuple[str, ...]:
+    """从 appdetails.categories 提取精炼核心属性标签。"""
+    if not isinstance(categories, list):
+        return ()
+    descs = [
+        str(item.get("description") or "").strip()
+        for item in categories
+        if isinstance(item, dict) and item.get("description")
+    ]
+    lowered = [d.casefold() for d in descs]
+    features: list[str] = []
+    if any(
+        any(kw in text for kw in ("合作", "多人", "co-op", "multi-player"))
+        for text in lowered
+    ):
+        features.append("多人/合作")
+    elif any("单人" in text or "single-player" in text for text in lowered):
+        features.append("单人")
+    if any(
+        any(kw in text for kw in ("控制器", "手柄", "controller")) for text in lowered
+    ):
+        features.append("手柄支持")
+    if any("创意工坊" in text or "workshop" in text for text in lowered):
+        features.append("创意工坊")
+    return tuple(features)
+
+
+def _clean_short_description(raw: object, *, limit: int = 96) -> str:
+    """清理商店简介中的 HTML 标签与多余空白，并按字数上限自然截断。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    cleaned = unescape(re.sub(r"<[^>]+>", "", raw))
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 1].rstrip("，。、；：,. ") + "…"
+
+
+def _parse_review_summary(
+    raw: object,
+) -> tuple[int | None, int | None, str | None]:
+    """解析 IStoreBrowseService 的单条评测摘要，返回 (好评率, 评测数, 等级文案)。"""
+    if not isinstance(raw, dict):
+        return None, None, None
+    count = raw.get("review_count")
+    percent = raw.get("percent_positive")
+    label = raw.get("review_score_label")
+    if (
+        not isinstance(count, int)
+        or isinstance(count, bool)
+        or count <= 0
+        or not isinstance(percent, int)
+        or isinstance(percent, bool)
+    ):
+        return None, None, None
+    label_text = label.strip() if isinstance(label, str) and label.strip() else None
+    return percent, count, label_text
+
+
 class SteamAPIClient:
     """Steam Web API、社区主页解析与图片缓存客户端（复用单个异步 HTTP 连接池）。"""
 
@@ -122,6 +251,7 @@ class SteamAPIClient:
         backoff_factor: float = 2.0,
         cache_ttl: int = 86400,
         game_cache_ttl: int | None = None,
+        itad_api_key: str | None = None,
     ) -> None:
         self._api_keys = api_keys
         self._cache_dir = cache_dir
@@ -135,10 +265,15 @@ class SteamAPIClient:
             if game_cache_ttl is None
             else game_cache_ttl
         )
+        self._itad_api_key = (
+            itad_api_key.strip() or None if isinstance(itad_api_key, str) else None
+        )
         self._http: httpx.AsyncClient | None = None
         self._asset_semaphore = asyncio.Semaphore(_MAX_ASSET_CONCURRENCY)
         self._store_app_cache: dict[str, tuple[float, StoreAppInfo | None]] = {}
         self._perfect_game_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+        self._itad_uuid_cache: dict[str, tuple[float, str | None]] = {}
+        self._itad_history_cache: dict[str, tuple[float, StorePriceHistory | None]] = {}
         self._default_avatar = (ICONS_DIR / "unknown_avatar.jpg").read_bytes()
         self._default_achievement = (
             ICONS_DIR / "default_achievement_image.png"
@@ -451,6 +586,476 @@ class SteamAPIClient:
         )
         self._store_app_cache[cleaned] = (now + _STORE_INFO_TTL, info)
         return info
+
+    async def search_store_game(self, term: str) -> str | None:
+        """按游戏名检索 Steam 商店，返回最匹配的首个有效游戏 AppID；无匹配返回 None。
+
+        Raises:
+            SteamAPIUnavailable: 商店搜索接口网络异常、非 200 或返回非法 JSON。
+        """
+        cleaned = " ".join(term.split())
+        if not cleaned:
+            return None
+        try:
+            async with self._asset_semaphore:
+                response = await self._get_http().get(
+                    STEAM_STORE_SEARCH_URL,
+                    params={"term": cleaned, "l": "schinese", "cc": "cn"},
+                )
+            if response.status_code != 200:
+                raise SteamAPIUnavailable(
+                    f"Steam 商店搜索返回异常状态码 {response.status_code}"
+                )
+            payload = response.json()
+        except SteamAPIUnavailable:
+            raise
+        except Exception as exc:
+            raise SteamAPIUnavailable(f"请求 Steam 商店搜索失败: {exc!r}") from exc
+
+        if not isinstance(payload, dict):
+            raise SteamAPIUnavailable("Steam 商店搜索返回结构异常")
+        items = payload.get("items")
+        if not isinstance(items, list):
+            return None
+
+        fallback_id: str | None = None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            if isinstance(raw_id, bool) or raw_id is None:
+                continue
+            app_id = str(raw_id).strip()
+            if not (app_id.isascii() and app_id.isdecimal() and int(app_id) > 0):
+                continue
+            if item.get("type") == "app":
+                return app_id
+            if fallback_id is None:
+                fallback_id = app_id
+        return fallback_id
+
+    async def _fetch_appdetails_raw(self, app_id: str) -> dict[str, Any] | None:
+        try:
+            async with self._asset_semaphore:
+                response = await self._get_http().get(
+                    STEAM_STORE_APPDETAILS_URL,
+                    params={"appids": app_id, "cc": "cn", "l": "schinese"},
+                )
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+        except Exception as exc:
+            logger.debug(f"请求 Steam appdetails({app_id}) 失败: {exc!r}")
+            return None
+
+        entry = payload.get(app_id) if isinstance(payload, dict) else None
+        if isinstance(entry, dict) and entry.get("success") is True:
+            data = entry.get("data")
+            if isinstance(data, dict):
+                return data
+        return None
+
+    async def _fetch_store_browse_item(self, app_id: str) -> dict[str, Any] | None:
+        query_payload = {
+            "ids": [{"appid": int(app_id)}],
+            "context": {"language": "schinese", "country_code": "CN"},
+            "data_request": {"include_reviews": True, "include_basic_info": True},
+        }
+        try:
+            async with self._asset_semaphore:
+                response = await self._get_http().get(
+                    STEAM_STORE_BROWSE_URL,
+                    params={"input_json": json.dumps(query_payload)},
+                )
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+        except Exception as exc:
+            logger.debug(f"请求 Steam IStoreBrowseService({app_id}) 失败: {exc!r}")
+            return None
+
+        items = (
+            payload.get("response", {}).get("store_items")
+            if isinstance(payload, dict) and isinstance(payload.get("response"), dict)
+            else None
+        )
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            return items[0]
+        return None
+
+    async def _fetch_current_players(self, app_id: str) -> int | None:
+        try:
+            async with self._asset_semaphore:
+                response = await self._get_http().get(
+                    STEAM_CURRENT_PLAYERS_URL,
+                    params={"appid": app_id},
+                )
+            if response.status_code != 200:
+                return None
+            payload = response.json()
+        except Exception as exc:
+            logger.debug(f"请求 Steam 当前在线人数({app_id}) 失败: {exc!r}")
+            return None
+
+        body = payload.get("response") if isinstance(payload, dict) else None
+        if not isinstance(body, dict) or body.get("result") != 1:
+            return None
+        count = body.get("player_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+            return count
+        return None
+
+    async def _lookup_itad_uuid(self, app_id: str, api_key: str) -> str | None:
+        """按 Steam AppID 解析 ITAD 游戏 UUID（带长 TTL 进程内缓存）。"""
+        now = time.monotonic()
+        cached = self._itad_uuid_cache.get(app_id)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+
+        try:
+            async with self._asset_semaphore:
+                response = await self._get_http().get(
+                    ITAD_LOOKUP_URL,
+                    params={"appid": app_id, "key": api_key},
+                )
+            if response.status_code != 200:
+                self._itad_uuid_cache[app_id] = (now + _ITAD_UUID_FAIL_TTL, None)
+                return None
+            payload = response.json()
+        except Exception as exc:
+            logger.debug(f"请求 ITAD lookup({app_id}) 失败: {exc!r}")
+            self._itad_uuid_cache[app_id] = (now + _ITAD_UUID_FAIL_TTL, None)
+            return None
+
+        game = (
+            payload.get("game")
+            if isinstance(payload, dict) and payload.get("found") is True
+            else None
+        )
+        uuid = game.get("id") if isinstance(game, dict) else None
+        if isinstance(uuid, str) and uuid.strip():
+            cleaned_uuid = uuid.strip()
+            self._itad_uuid_cache[app_id] = (now + _ITAD_UUID_TTL, cleaned_uuid)
+            return cleaned_uuid
+
+        self._itad_uuid_cache[app_id] = (now + _ITAD_UUID_FAIL_TTL, None)
+        return None
+
+    async def _fetch_itad_price_history(self, app_id: str) -> StorePriceHistory | None:
+        """查询可选 ITAD Steam 国区史低与近 1 年价格变动；失败或 429 静默返回 None。"""
+        api_key = self._itad_api_key
+        if not api_key:
+            return None
+
+        now = time.monotonic()
+        cached = self._itad_history_cache.get(app_id)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+
+        uuid = await self._lookup_itad_uuid(app_id, api_key)
+        if uuid is None:
+            return None
+
+        since_iso = (datetime.now(UTC) - timedelta(days=365)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
+        async def _get_overview() -> dict[str, Any] | None:
+            try:
+                async with self._asset_semaphore:
+                    resp = await self._get_http().post(
+                        ITAD_OVERVIEW_URL,
+                        params={
+                            "country": "CN",
+                            "shops": _ITAD_STEAM_SHOP_ID,
+                            "key": api_key,
+                        },
+                        json=[uuid],
+                    )
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+            except Exception as exc:
+                logger.debug(f"请求 ITAD overview({app_id}) 失败: {exc!r}")
+                return None
+
+        async def _get_history() -> list[Any] | None:
+            try:
+                async with self._asset_semaphore:
+                    resp = await self._get_http().get(
+                        ITAD_HISTORY_URL,
+                        params={
+                            "id": uuid,
+                            "country": "CN",
+                            "shops": _ITAD_STEAM_SHOP_ID,
+                            "since": since_iso,
+                            "key": api_key,
+                        },
+                    )
+                if resp.status_code != 200:
+                    return None
+                data = resp.json()
+                return data if isinstance(data, list) else None
+            except Exception as exc:
+                logger.debug(f"请求 ITAD history({app_id}) 失败: {exc!r}")
+                return None
+
+        overview_payload, history_payload = await asyncio.gather(
+            _get_overview(),
+            _get_history(),
+        )
+
+        lowest_price: float | None = None
+        lowest_timestamp: int | None = None
+        regular_price: float | None = None
+
+        if isinstance(overview_payload, dict):
+            raw_prices = overview_payload.get("prices")
+            if isinstance(raw_prices, list) and raw_prices:
+                entry = next(
+                    (
+                        item
+                        for item in raw_prices
+                        if isinstance(item, dict) and item.get("id") == uuid
+                    ),
+                    raw_prices[0] if isinstance(raw_prices[0], dict) else None,
+                )
+                if isinstance(entry, dict):
+                    current = entry.get("current")
+                    if isinstance(current, dict):
+                        regular_price = _parse_itad_price_amount(current.get("regular"))
+                    lowest = entry.get("lowest")
+                    if isinstance(lowest, dict):
+                        lowest_price = _parse_itad_price_amount(lowest.get("price"))
+                        lowest_timestamp = _parse_iso_timestamp(lowest.get("timestamp"))
+                        if regular_price is None:
+                            regular_price = _parse_itad_price_amount(
+                                lowest.get("regular")
+                            )
+
+        by_ts: dict[int, float] = {}
+        if isinstance(history_payload, list):
+            for entry in history_payload:
+                if not isinstance(entry, dict):
+                    continue
+                deal = entry.get("deal")
+                if not isinstance(deal, dict):
+                    continue
+                ts = _parse_iso_timestamp(entry.get("timestamp"))
+                price_val = _parse_itad_price_amount(deal.get("price"))
+                if ts is not None and price_val is not None:
+                    by_ts[ts] = price_val
+                if regular_price is None:
+                    regular_price = _parse_itad_price_amount(deal.get("regular"))
+
+        points = tuple(
+            PriceHistoryPoint(timestamp=ts, price=price_val)
+            for ts, price_val in sorted(by_ts.items())
+        )
+        if lowest_price is None and not points:
+            self._itad_history_cache[app_id] = (now + _ITAD_PRICE_FAIL_TTL, None)
+            return None
+
+        history = StorePriceHistory(
+            lowest_price=lowest_price,
+            lowest_timestamp=lowest_timestamp,
+            regular_price=regular_price,
+            points=points,
+        )
+        self._itad_history_cache[app_id] = (now + _ITAD_PRICE_TTL, history)
+        return history
+
+    async def fetch_store_game_detail(self, app_id: str) -> StoreGameDetail | None:
+        """并发聚合 Steam 商店详情、评测、实时在线与可选 ITAD 国区史低数据。"""
+        cleaned = app_id.strip()
+        if not (cleaned and cleaned.isascii() and cleaned.isdecimal()):
+            return None
+
+        appdetails, browse_item, current_players, price_history = await asyncio.gather(
+            self._fetch_appdetails_raw(cleaned),
+            self._fetch_store_browse_item(cleaned),
+            self._fetch_current_players(cleaned),
+            self._fetch_itad_price_history(cleaned),
+        )
+
+        browse_name = (
+            str(browse_item.get("name") or "").strip()
+            if isinstance(browse_item, dict)
+            else ""
+        )
+        if appdetails is None and not browse_name:
+            return None
+
+        name = (
+            str(appdetails.get("name") or "").strip()
+            if appdetails is not None and appdetails.get("name")
+            else browse_name or cleaned
+        )
+
+        developer: str | None = None
+        if appdetails is not None:
+            raw_devs = appdetails.get("developers")
+            if isinstance(raw_devs, list):
+                developer = next(
+                    (d.strip() for d in raw_devs if isinstance(d, str) and d.strip()),
+                    None,
+                )
+        if developer is None and isinstance(browse_item, dict):
+            basic = browse_item.get("basic_info")
+            raw_devs = basic.get("developers") if isinstance(basic, dict) else None
+            if isinstance(raw_devs, list):
+                developer = next(
+                    (
+                        str(d.get("name")).strip()
+                        for d in raw_devs
+                        if isinstance(d, dict) and str(d.get("name") or "").strip()
+                    ),
+                    None,
+                )
+
+        release_date: str | None = None
+        coming_soon = False
+        if appdetails is not None and isinstance(appdetails.get("release_date"), dict):
+            rel = appdetails["release_date"]
+            coming_soon = bool(rel.get("coming_soon", False))
+            raw_date = rel.get("date")
+            if isinstance(raw_date, str) and raw_date.strip():
+                release_date = raw_date.strip()
+
+        is_free = bool(
+            (appdetails is not None and appdetails.get("is_free"))
+            or (isinstance(browse_item, dict) and browse_item.get("is_free"))
+        )
+
+        discount_percent = 0
+        initial_price: str | None = None
+        final_price: str | None = None
+        initial_price_cents: int | None = None
+        final_price_cents: int | None = None
+        discount_end_timestamp: int | None = None
+
+        # 优先采用 IStoreBrowseService 的最新国区购买项（含折扣截止时间），缺失时回退 appdetails。
+        purchase_opt = (
+            browse_item.get("best_purchase_option")
+            if isinstance(browse_item, dict)
+            else None
+        )
+        if isinstance(purchase_opt, dict):
+            raw_pct = purchase_opt.get("discount_pct")
+            if isinstance(raw_pct, int) and not isinstance(raw_pct, bool):
+                discount_percent = max(0, raw_pct)
+            initial_price_cents = _parse_cents(
+                purchase_opt.get("original_price_in_cents")
+            )
+            final_price_cents = _parse_cents(purchase_opt.get("final_price_in_cents"))
+            initial_price = _normalize_price_text(
+                purchase_opt.get("formatted_original_price")
+            )
+            final_price = _normalize_price_text(
+                purchase_opt.get("formatted_final_price")
+            )
+            if final_price is None and final_price_cents is not None:
+                final_price = f"¥{final_price_cents / 100:.2f}"
+            if initial_price is None and initial_price_cents is not None:
+                initial_price = f"¥{initial_price_cents / 100:.2f}"
+            active_discounts = purchase_opt.get("active_discounts")
+            if (
+                isinstance(active_discounts, list)
+                and active_discounts
+                and isinstance(active_discounts[0], dict)
+            ):
+                raw_end = active_discounts[0].get("discount_end_date")
+                if (
+                    isinstance(raw_end, int)
+                    and not isinstance(raw_end, bool)
+                    and raw_end > 0
+                ):
+                    discount_end_timestamp = raw_end
+
+        if (
+            final_price is None
+            and appdetails is not None
+            and isinstance(appdetails.get("price_overview"), dict)
+        ):
+            overview = appdetails["price_overview"]
+            raw_pct = overview.get("discount_percent")
+            if isinstance(raw_pct, int) and not isinstance(raw_pct, bool):
+                discount_percent = max(0, raw_pct)
+            initial_price_cents = _parse_cents(overview.get("initial"))
+            final_price_cents = _parse_cents(overview.get("final"))
+            initial_price = _normalize_price_text(overview.get("initial_formatted"))
+            final_price = _normalize_price_text(overview.get("final_formatted"))
+            if final_price is None and final_price_cents is not None:
+                final_price = f"¥{final_price_cents / 100:.2f}"
+            if initial_price is None and initial_price_cents is not None:
+                initial_price = f"¥{initial_price_cents / 100:.2f}"
+
+        langs = (
+            str(appdetails.get("supported_languages") or "")
+            if appdetails is not None
+            else ""
+        )
+        supports_schinese = "简体中文" in langs or "Simplified Chinese" in langs
+        features = (
+            _extract_store_features(appdetails.get("categories"))
+            if appdetails is not None
+            else ()
+        )
+        genres: tuple[str, ...] = ()
+        if appdetails is not None and isinstance(appdetails.get("genres"), list):
+            seen_genres: list[str] = []
+            for g in appdetails["genres"]:
+                if not isinstance(g, dict):
+                    continue
+                desc = str(g.get("description") or "").strip()
+                if desc and desc not in seen_genres:
+                    seen_genres.append(desc)
+                if len(seen_genres) >= 4:
+                    break
+            genres = tuple(seen_genres)
+
+        short_description = (
+            _clean_short_description(appdetails.get("short_description"))
+            if appdetails is not None
+            else ""
+        )
+
+        reviews = browse_item.get("reviews") if isinstance(browse_item, dict) else None
+        review_percent, review_count, review_label = _parse_review_summary(
+            reviews.get("summary_filtered") if isinstance(reviews, dict) else None
+        )
+        schinese_percent, schinese_count, _ = _parse_review_summary(
+            reviews.get("summary_language_specific")
+            if isinstance(reviews, dict)
+            else None
+        )
+
+        return StoreGameDetail(
+            app_id=cleaned,
+            name=name,
+            developer=developer,
+            release_date=release_date,
+            coming_soon=coming_soon,
+            is_free=is_free,
+            discount_percent=discount_percent,
+            initial_price=initial_price,
+            final_price=final_price,
+            initial_price_cents=initial_price_cents,
+            final_price_cents=final_price_cents,
+            discount_end_timestamp=discount_end_timestamp,
+            supports_schinese=supports_schinese,
+            features=features,
+            genres=genres,
+            short_description=short_description,
+            current_players=current_players,
+            review_percent=review_percent,
+            review_count=review_count,
+            review_label=review_label,
+            schinese_review_percent=schinese_percent,
+            schinese_review_count=schinese_count,
+            price_history=price_history,
+        )
 
     def _cache_path(self, filename: str) -> Path | None:
         return self._cache_dir / filename if self._cache_dir is not None else None

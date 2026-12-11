@@ -5,6 +5,11 @@ from pathlib import Path
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
+def _png_size(data: bytes) -> tuple[int, int]:
+    assert data.startswith(PNG_MAGIC)
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
 def _sample_icon_bytes() -> bytes:
     from nonebot_plugin_steam_info_next.infra.render import ICONS_DIR
 
@@ -68,7 +73,7 @@ async def test_render_friends_status_covers_all_sections() -> None:
     ]
 
     png = await renderer.render_friends_status(avatar, "测试 QQ 群", friends)
-    assert png.startswith(PNG_MAGIC)
+    assert _png_size(png)[0] == 800
     assert len(png) > 1000
 
 
@@ -134,9 +139,9 @@ async def test_render_play_changes_supports_three_states_frames_and_fallback() -
             ),
         ]
     )
-    assert single_fallback.startswith(PNG_MAGIC)
+    assert _png_size(single_fallback)[0] == 880
     assert single_stop.startswith(PNG_MAGIC)
-    assert stacked.startswith(PNG_MAGIC)
+    assert _png_size(stacked)[0] == 880
     assert single_stop != single_fallback
     assert len(stacked) > len(single_fallback)
 
@@ -176,7 +181,7 @@ async def test_render_player_profile_and_missing_font_fallback(tmp_path: Path) -
     )
 
     png = await renderer.render_player_profile(profile, "123456")
-    assert png.startswith(PNG_MAGIC)
+    assert _png_size(png)[0] == 1260
     assert len(png) > 1000
 
 
@@ -243,8 +248,8 @@ async def test_render_owned_games_supports_single_multi_discount_and_fallback() 
             ),
         ]
     )
-    assert single.startswith(PNG_MAGIC)
-    assert stacked.startswith(PNG_MAGIC)
+    assert _png_size(single)[0] == 880
+    assert _png_size(stacked)[0] == 880
     assert len(stacked) > len(single)
 
 
@@ -315,7 +320,116 @@ async def test_render_playtime_wall_supports_perfect_badge_frame_and_fallback() 
 
     png_base = await renderer.render_playtime_wall(base_wall)
     png_perfect = await renderer.render_playtime_wall(perfect_wall)
-    assert png_base.startswith(PNG_MAGIC)
-    assert png_perfect.startswith(PNG_MAGIC)
+    assert _png_size(png_base)[0] == 922
+    assert _png_size(png_perfect)[0] == 922
     assert len(png_perfect) > 1000
     assert png_perfect != png_base
+
+
+async def test_render_store_game_with_and_without_itad_and_svg_chart() -> None:
+    from nonebot_plugin_steam_info_next.infra.render import build_price_chart_svg
+    from nonebot_plugin_steam_info_next.models import (
+        PriceHistoryPoint,
+        StoreGameCardData,
+        StoreGameDetail,
+        StoreGameOwnerItem,
+        StorePriceHistory,
+    )
+
+    now_ts = 1796900000
+    # 空历史或单点无变动不渲染曲线
+    assert build_price_chart_svg(StorePriceHistory(), now=now_ts) is None
+    assert (
+        build_price_chart_svg(
+            StorePriceHistory(points=(PriceHistoryPoint(now_ts - 86400 * 30, 58.0),)),
+            current_price=58.0,
+            now=now_ts,
+        )
+        is None
+    )
+
+    history = StorePriceHistory(
+        lowest_price=29.0,
+        lowest_timestamp=now_ts - 86400 * 90,
+        regular_price=58.0,
+        points=(
+            PriceHistoryPoint(now_ts - 86400 * 300, 58.0),
+            PriceHistoryPoint(now_ts - 86400 * 180, 29.0),
+            PriceHistoryPoint(now_ts - 86400 * 160, 58.0),
+            PriceHistoryPoint(now_ts - 86400 * 10, 29.0),
+        ),
+    )
+    built = build_price_chart_svg(
+        history, current_price=29.0, regular_price=58.0, now=now_ts
+    )
+    assert built is not None
+    svg_bytes, x_labels, legend = built
+    assert svg_bytes.startswith(b"<svg ")
+    assert len(x_labels) == 5
+    assert x_labels[-1] == "现在"
+    assert "原价 ¥58" in legend
+    assert "史低 ¥29" in legend
+
+    renderer = _make_renderer()
+    avatar = _sample_icon_bytes()
+    header = _sample_header_bytes()
+
+    with_itad = StoreGameCardData(
+        detail=StoreGameDetail(
+            app_id="367520",
+            name="Hollow Knight",
+            developer="Team Cherry",
+            release_date="2017 年 2 月 24 日",
+            discount_percent=50,
+            initial_price="¥58.00",
+            final_price="¥29.00",
+            initial_price_cents=5800,
+            final_price_cents=2900,
+            discount_end_timestamp=now_ts + 86400 * 4,
+            supports_schinese=True,
+            features=("单人", "手柄支持"),
+            genres=("动作", "冒险", "独立"),
+            short_description="经典手绘 2D 动作冒险。",
+            current_players=11020,
+            review_percent=96,
+            review_count=512364,
+            review_label="好评如潮",
+            schinese_review_percent=95,
+            schinese_review_count=115326,
+            price_history=history,
+        ),
+        header=header,
+        owners=[
+            StoreGameOwnerItem(name="Misty", avatar=avatar, avatar_frame=avatar),
+            StoreGameOwnerItem(name="Alice", avatar=avatar),
+        ],
+        total_owners=15,
+    )
+    no_itad = StoreGameCardData(
+        detail=StoreGameDetail(
+            app_id="367520",
+            name="Hollow Knight",
+            developer="Team Cherry",
+            release_date="2017 年 2 月 24 日",
+            is_free=True,
+            supports_schinese=False,
+            current_players=None,
+            review_percent=96,
+            review_count=512364,
+            review_label="好评如潮",
+            schinese_review_percent=None,
+            schinese_review_count=None,
+            price_history=None,
+        ),
+        header=None,
+        owners=[],
+        total_owners=0,
+    )
+
+    png_itad = await renderer.render_store_game(with_itad, now=now_ts)
+    png_plain = await renderer.render_store_game(no_itad, now=now_ts)
+    w_itad, h_itad = _png_size(png_itad)
+    w_plain, h_plain = _png_size(png_plain)
+    assert w_itad == 1080
+    assert w_plain == 1080
+    assert h_itad > h_plain

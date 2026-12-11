@@ -71,6 +71,10 @@ class Config(BaseModel):
         default=86400,
         description="图片缓存过期时间（秒）",
     )
+    steam_itad_api_key: str | None = Field(
+        default=None,
+        description="可选的 IsThereAnyDeal API Key；配置后商店卡片启用国区史低与近 1 年价格曲线",
+    )
 
     @field_validator("steam_api_key", mode="before")
     @classmethod
@@ -83,3 +87,10 @@ class Config(BaseModel):
     @classmethod
     def clean_ignored_games(cls, v: list[str]) -> list[str]:
         return [cleaned for item in v if (cleaned := item.strip())]
+
+    @field_validator("steam_itad_api_key", mode="before")
+    @classmethod
+    def clean_itad_api_key(cls, v: str | None) -> str | None:
+        if isinstance(v, str):
+            return v.strip() or None
+        return v

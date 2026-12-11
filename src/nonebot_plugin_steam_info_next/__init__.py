@@ -23,6 +23,7 @@ __plugin_meta__ = PluginMetadata(
         "steam list | steam check | "
         "steam info [<@用户|SteamID|好友代码>] | "
         "steam wall [<@用户|SteamID|好友代码>] | "
+        "steam game <游戏名|商店链接> | "
         "steam ignore [(add|del) <游戏名|AppID>] | "
         "steam library [on|off] | "
         "steam (enable|disable)"

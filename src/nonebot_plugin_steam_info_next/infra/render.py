@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,8 @@ from ..models import (
     PlayChangeItem,
     PlayerProfile,
     PlaytimeWallData,
+    StoreGameCardData,
+    StorePriceHistory,
 )
 
 ASSETS_DIR = Path(__file__).parent / "assets"
@@ -25,6 +30,7 @@ STYLESHEET_TEXT = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
 FRIENDS_CARD_WIDTH = 400
 PLAY_CHANGE_CARD_WIDTH = 440
 OWNED_GAMES_CARD_WIDTH = 440
+STORE_GAME_CARD_WIDTH = 540
 PROFILE_CARD_WIDTH = 840
 WALL_UNIT_W = 36
 WALL_UNIT_H = 54
@@ -65,6 +71,177 @@ def _wall_time_style(span: int) -> tuple[int, int, int]:
     if span >= 4:
         return 14, 7, 5
     return 12, 5, 4
+
+
+def _format_review_count(count: int) -> str:
+    return f"{count / 10000:.1f}万评" if count >= 10000 else f"{count}评"
+
+
+def _format_yuan_compact(value: float) -> str:
+    rounded = round(value, 2)
+    if abs(rounded - round(rounded)) < 0.005:
+        return f"¥{round(rounded)}"
+    return f"¥{rounded:.2f}".rstrip("0").rstrip(".")
+
+
+def build_price_chart_svg(
+    history: StorePriceHistory,
+    *,
+    current_price: float | None = None,
+    regular_price: float | None = None,
+    now: int | None = None,
+) -> tuple[bytes, list[str], str] | None:
+    """将近 1 年国区价格历史编译为纯矢量阶梯折线 SVG、横轴刻度与图例；数据不足返回 None。"""
+    now_ts = int(time.time()) if now is None else now
+    window_sec = 365 * 86400
+    window_start = now_ts - window_sec
+
+    sorted_pts = sorted(history.points, key=lambda p: p.timestamp)
+    before_window = [p for p in sorted_pts if p.timestamp < window_start]
+    in_window = [p for p in sorted_pts if window_start <= p.timestamp <= now_ts]
+
+    series: list[tuple[int, float]] = []
+    if before_window:
+        series.append((window_start, before_window[-1].price))
+    for pt in in_window:
+        if series and series[-1][0] == pt.timestamp:
+            series[-1] = (pt.timestamp, pt.price)
+        else:
+            series.append((pt.timestamp, pt.price))
+
+    if not series:
+        return None
+
+    tail_price = current_price if current_price is not None else series[-1][1]
+    distinct_prices = {round(price, 2) for _, price in series} | {round(tail_price, 2)}
+    if len(series) < 2 and len(distinct_prices) < 2:
+        return None
+
+    # 若首个记录晚于 1 年窗口起点，以原价或首个记录价向左延展铺满横轴。
+    if series[0][0] > window_start:
+        lead_price = (
+            regular_price
+            if regular_price is not None and regular_price > 0
+            else history.regular_price or series[0][1]
+        )
+        series.insert(0, (window_start, lead_price))
+
+    if series[-1][0] < now_ts:
+        series.append((now_ts, tail_price))
+    else:
+        series[-1] = (now_ts, tail_price)
+
+    norm_pts = [
+        (max(0.0, min(1.0, (ts - window_start) / window_sec)), price)
+        for ts, price in series
+    ]
+
+    all_prices = [p for _, p in norm_pts]
+    if regular_price is not None and regular_price > 0:
+        all_prices.append(regular_price)
+    elif history.regular_price is not None and history.regular_price > 0:
+        all_prices.append(history.regular_price)
+    if history.lowest_price is not None:
+        all_prices.append(history.lowest_price)
+
+    data_max = max(all_prices)
+    data_min = min(all_prices)
+    pad = max((data_max - data_min) * 0.2, max(data_max * 0.1, 2.0))
+    y_max = float(math.ceil(data_max + pad * 0.5))
+    y_min = max(0.0, float(math.floor(data_min - pad * 0.7)))
+    if y_max <= y_min:
+        y_max = y_min + 10.0
+
+    w, h = 468, 108
+    left, right, top, bottom = 42, 6, 10, 10
+    plot_w = w - left - right
+    plot_h = h - top - bottom
+    span_y = max(y_max - y_min, 1.0)
+
+    def _sx(t: float) -> float:
+        return left + t * plot_w
+
+    def _sy(val: float) -> float:
+        return top + (y_max - val) / span_y * plot_h
+
+    step_pts: list[tuple[float, float]] = []
+    for idx, (t, price) in enumerate(norm_pts):
+        x, y = _sx(t), _sy(price)
+        if idx > 0:
+            step_pts.append((x, step_pts[-1][1]))
+        step_pts.append((x, y))
+
+    line_d = " ".join(
+        f"{'M' if idx == 0 else 'L'}{x:.1f},{y:.1f}"
+        for idx, (x, y) in enumerate(step_pts)
+    )
+    area_d = (
+        f"{line_d} L{step_pts[-1][0]:.1f},{top + plot_h:.1f} "
+        f"L{step_pts[0][0]:.1f},{top + plot_h:.1f} Z"
+    )
+
+    low_price = min(p for _, p in norm_pts)
+    low_y = _sy(low_price)
+    low_t = max(t for t, p in norm_pts if p == low_price)
+    low_x = _sx(low_t)
+    mid_price = (y_max + y_min) / 2
+    mid_y = _sy(mid_price)
+    top_y = _sy(y_max)
+
+    mid_tick = ""
+    if abs(mid_y - top_y) >= 14 and abs(mid_y - low_y) >= 14:
+        mid_tick = (
+            f'  <line x1="{left}" y1="{mid_y:.1f}" x2="{w - right}" y2="{mid_y:.1f}" '
+            f'stroke="#1c2a3a" stroke-width="1" stroke-dasharray="3,3"/>\n'
+            f'  <text x="{left - 6}" y="{mid_y + 4:.1f}" fill="#5b7085" '
+            f'font-size="10" text-anchor="end">{_format_yuan_compact(mid_price)}</text>\n'
+        )
+    top_label = (
+        f'  <text x="{left - 6}" y="{top_y + 4:.1f}" fill="#6e849a" '
+        f'font-size="10" text-anchor="end">{_format_yuan_compact(y_max)}</text>\n'
+        if abs(low_y - top_y) >= 14
+        else ""
+    )
+
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}">\n'
+        "  <defs>\n"
+        '    <linearGradient id="areaFill" x1="0%" y1="0%" x2="0%" y2="100%">\n'
+        '      <stop offset="0%" stop-color="#66c0f4" stop-opacity="0.34"/>\n'
+        '      <stop offset="100%" stop-color="#66c0f4" stop-opacity="0.02"/>\n'
+        "    </linearGradient>\n"
+        "  </defs>\n"
+        f'  <line x1="{left}" y1="{top_y:.1f}" x2="{w - right}" y2="{top_y:.1f}" stroke="#223244" stroke-width="1"/>\n'
+        f"{mid_tick}"
+        f'  <line x1="{left}" y1="{low_y:.1f}" x2="{w - right}" y2="{low_y:.1f}" stroke="#4b7b3f" stroke-width="1" stroke-dasharray="4,3"/>\n'
+        f"{top_label}"
+        f'  <text x="{left - 6}" y="{low_y + 4:.1f}" fill="#a9e469" font-size="10" text-anchor="end">{_format_yuan_compact(low_price)}</text>\n'
+        f'  <path d="{area_d}" fill="url(#areaFill)"/>\n'
+        f'  <path d="{line_d}" fill="none" stroke="#66c0f4" stroke-width="2.2" stroke-linejoin="round"/>\n'
+        f'  <circle cx="{low_x:.1f}" cy="{low_y:.1f}" r="5.5" fill="#beee11" opacity="0.24"/>\n'
+        f'  <circle cx="{low_x:.1f}" cy="{low_y:.1f}" r="3.2" fill="#beee11" stroke="#101822" stroke-width="1.2"/>\n'
+        "</svg>"
+    )
+
+    x_labels = [
+        datetime.fromtimestamp(window_start + round(window_sec * frac), tz=UTC)
+        .astimezone()
+        .strftime("%y-%m")
+        for frac in (0.0, 0.25, 0.5, 0.75)
+    ]
+    x_labels.append("现在")
+
+    legend_parts: list[str] = []
+    reg = (
+        regular_price
+        if regular_price is not None and regular_price > 0
+        else history.regular_price
+    )
+    if reg is not None and reg > 0:
+        legend_parts.append(f"原价 {_format_yuan_compact(reg)}")
+    hist_low = history.lowest_price if history.lowest_price is not None else low_price
+    legend_parts.append(f"史低 {_format_yuan_compact(hist_low)}")
+    return svg.encode("utf-8"), x_labels, " · ".join(legend_parts)
 
 
 def _load_font_resources(
@@ -125,13 +302,16 @@ class SteamCardRenderer:
         *,
         width: int,
         dynamic_images: Sequence[ImageResource],
+        device_pixel_ratio: float = 2.0,
     ) -> bytes:
+        # takumi-py 的 width 参数按物理像素截断，需乘以 DPR 与缩放后的逻辑布局对齐。
         return self._templates.render(
             template_name,
             context,
             stylesheets=[STYLESHEET_TEXT],
-            width=width,
+            width=round(width * device_pixel_ratio),
             height=None,
+            device_pixel_ratio=device_pixel_ratio,
             format="png",
             images=[*self._static_images, *dynamic_images],
             font_families=self._font_families,
@@ -420,6 +600,7 @@ class SteamCardRenderer:
             context,
             width=PROFILE_CARD_WIDTH,
             dynamic_images=dynamic_images,
+            device_pixel_ratio=1.5,
         )
 
     async def render_playtime_wall(self, wall: PlaytimeWallData) -> bytes:
@@ -509,4 +690,216 @@ class SteamCardRenderer:
             context,
             width=card_width,
             dynamic_images=dynamic_images,
+            device_pixel_ratio=1.0,
+        )
+
+    async def render_store_game(
+        self,
+        card: StoreGameCardData,
+        *,
+        now: int | None = None,
+    ) -> bytes:
+        """渲染 Steam 商店游戏详情卡片（支持可选 ITAD 史低曲线与本群拥有者）并返回 2x PNG。"""
+        now_ts = int(time.time()) if now is None else now
+        detail = card.detail
+        dynamic_images: list[ImageResource] = []
+
+        if card.header is not None:
+            header_src = "img://store-header"
+            dynamic_images.append(
+                ImageResource(src=header_src, data=card.header, cache="none")
+            )
+        else:
+            header_src = "asset://default_header_image.jpg"
+
+        # 价格通栏文案与色系
+        if detail.coming_soon and not detail.final_price:
+            price_text, price_class = "即将推出", "store-price-coming"
+        elif detail.is_free:
+            price_text, price_class = "免费开玩", "store-price-free"
+        elif detail.final_price:
+            price_text = detail.final_price
+            price_class = "store-price-sale" if detail.discount_percent > 0 else ""
+        else:
+            price_text, price_class = "暂无国区定价", "store-price-muted"
+
+        # 史低徽章（新史低 / 平史低）
+        history = detail.price_history
+        current_yuan = (
+            detail.final_price_cents / 100.0
+            if detail.final_price_cents is not None
+            else None
+        )
+        regular_yuan = (
+            detail.initial_price_cents / 100.0
+            if detail.initial_price_cents is not None
+            else current_yuan
+        )
+        hist_badge: str | None = None
+        hist_badge_new = False
+        if (
+            not detail.is_free
+            and not detail.coming_soon
+            and history is not None
+            and history.lowest_price is not None
+            and current_yuan is not None
+            and current_yuan > 0
+        ):
+            if current_yuan < history.lowest_price - 0.01:
+                hist_badge = "新史低"
+                hist_badge_new = True
+            elif (
+                abs(current_yuan - history.lowest_price) <= 0.01
+                and detail.discount_percent > 0
+            ):
+                hist_badge = "平史低"
+
+        # 特惠剩余时间
+        discount_end: str | None = None
+        if (
+            detail.discount_percent > 0
+            and detail.discount_end_timestamp is not None
+            and detail.discount_end_timestamp > now_ts
+        ):
+            remaining = detail.discount_end_timestamp - now_ts
+            prefix = "剩余" if hist_badge else "特惠剩余"
+            if remaining >= 86400:
+                days = int(remaining // 86400) + 1
+                discount_end = f"{prefix} {days} 天"
+            else:
+                hours = max(1, int(remaining // 3600))
+                discount_end = f"{prefix} {hours} 小时"
+
+        # 2~3 格等宽指标卡：当前在线 / 总好评 / 国区史低（无史低降级简中评测，均无仅排 2 格）
+        metrics: list[dict[str, str]] = [
+            {
+                "value": (
+                    f"{detail.current_players:,}"
+                    if detail.current_players is not None
+                    else "暂无"
+                ),
+                "value_class": (
+                    "store-metric-value-online"
+                    if detail.current_players is not None
+                    else "store-metric-value-muted"
+                ),
+                "label": "当前在线",
+            },
+            {
+                "value": (
+                    f"{detail.review_percent}%"
+                    if detail.review_percent is not None
+                    else "暂无"
+                ),
+                "value_class": (
+                    "store-metric-value-pos"
+                    if detail.review_percent is not None
+                    else "store-metric-value-muted"
+                ),
+                "label": (
+                    f"{detail.review_label or '全部评测'} · {_format_review_count(detail.review_count)}"
+                    if detail.review_count is not None
+                    else "全部评测"
+                ),
+            },
+        ]
+        if history is not None and history.lowest_price is not None:
+            hist_label = "国区史低"
+            if history.lowest_timestamp is not None:
+                ym = (
+                    datetime.fromtimestamp(history.lowest_timestamp, tz=UTC)
+                    .astimezone()
+                    .strftime("%Y-%m")
+                )
+                hist_label = f"国区史低 · {ym}"
+            metrics.append(
+                {
+                    "value": f"¥{history.lowest_price:.2f}",
+                    "value_class": "store-metric-value-hist",
+                    "label": hist_label,
+                }
+            )
+        elif (
+            detail.schinese_review_percent is not None
+            and detail.schinese_review_count is not None
+        ):
+            metrics.append(
+                {
+                    "value": f"{detail.schinese_review_percent}%",
+                    "value_class": "store-metric-value-pos",
+                    "label": f"简中评测 · {_format_review_count(detail.schinese_review_count)}",
+                }
+            )
+
+        # 可选近 1 年国区价格阶梯折线图 SVG
+        chart_src: str | None = None
+        chart_x_labels: list[str] = []
+        chart_legend = ""
+        if history is not None:
+            chart_built = build_price_chart_svg(
+                history,
+                current_price=current_yuan,
+                regular_price=regular_yuan,
+                now=now_ts,
+            )
+            if chart_built is not None:
+                chart_svg, chart_x_labels, chart_legend = chart_built
+                chart_src = "img://store-price-chart"
+                dynamic_images.append(
+                    ImageResource(src=chart_src, data=chart_svg, cache="none")
+                )
+
+        # 本群拥有者头像与官方头像框
+        serialized_owners: list[dict[str, str | None]] = []
+        for idx, owner in enumerate(card.owners):
+            avatar_src = f"img://store-owner-av-{idx}"
+            dynamic_images.append(
+                ImageResource(src=avatar_src, data=owner.avatar, cache="none")
+            )
+            frame_src: str | None = None
+            if owner.avatar_frame is not None:
+                frame_src = f"img://store-owner-fr-{idx}"
+                dynamic_images.append(
+                    ImageResource(src=frame_src, data=owner.avatar_frame, cache="none")
+                )
+            serialized_owners.append(
+                {
+                    "avatar_src": avatar_src,
+                    "frame_src": frame_src,
+                    "name": owner.name,
+                }
+            )
+
+        context = {
+            "header_src": header_src,
+            "price_text": price_text,
+            "price_class": price_class,
+            "discount_percent": detail.discount_percent,
+            "initial_price": detail.initial_price,
+            "hist_badge": hist_badge,
+            "hist_badge_new": hist_badge_new,
+            "discount_end": discount_end,
+            "name": detail.name,
+            "developer": detail.developer,
+            "release_date": detail.release_date,
+            "supports_schinese": detail.supports_schinese,
+            "cn_label": "支持简中" if detail.supports_schinese else "无简中",
+            "features": list(detail.features),
+            "genres": list(detail.genres),
+            "metrics": metrics,
+            "chart_src": chart_src,
+            "chart_x_labels": chart_x_labels,
+            "chart_legend": chart_legend,
+            "short_desc": detail.short_description,
+            "owners": serialized_owners,
+            "total_owners": card.total_owners,
+            "owners_overflow": card.total_owners > len(serialized_owners),
+        }
+        return await asyncio.to_thread(
+            self._render_sync,
+            "store_game.html",
+            context,
+            width=STORE_GAME_CARD_WIDTH,
+            dynamic_images=dynamic_images,
+            device_pixel_ratio=2.0,
         )

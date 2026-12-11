@@ -590,3 +590,88 @@ async def test_build_playtime_wall_counts_full_library_and_skips_unplayed() -> N
         ("1245620", False, False),
     ]
     fake_client.get_perfect_game_ids.assert_awaited_once_with("1", ["730", "1245620"])
+
+
+async def test_store_url_extraction_itad_config_and_card_owners_cap(
+    tmp_path,
+) -> None:
+    from nonebot_plugin_steam_info_next.config import Config
+    from nonebot_plugin_steam_info_next.infra.storage import OwnedGamesStore
+    from nonebot_plugin_steam_info_next.models import StoreGameDetail
+    from nonebot_plugin_steam_info_next.services import (
+        MAX_STORE_OWNERS_DISPLAY,
+        SteamInfoState,
+        build_store_game_card,
+    )
+    from nonebot_plugin_steam_info_next.utils import extract_store_app_id
+
+    assert Config().steam_itad_api_key is None
+    assert Config(steam_itad_api_key="   ").steam_itad_api_key is None
+    assert Config(steam_itad_api_key="  abc123  ").steam_itad_api_key == "abc123"
+
+    assert (
+        extract_store_app_id(
+            "看看 https://store.steampowered.com/app/367520/Hollow_Knight/"
+        )
+        == "367520"
+    )
+    assert (
+        extract_store_app_id(
+            "store.steampowered.com/app/730 和 https://store.steampowered.com/app/1245620"
+        )
+        == "730"
+    )
+    assert extract_store_app_id("https://store.steampowered.com/app/0/") is None
+    assert extract_store_app_id("hello world") is None
+
+    owned_store = OwnedGamesStore(tmp_path / "owned.json")
+    all_ids = [f"sid-{i:02d}" for i in range(15)]
+    for sid in all_ids:
+        owned_store.merge_baseline(sid, ["367520"])
+    owned_store.merge_baseline("sid-other", ["730"])
+
+    steam_state = SteamInfoState()
+    steam_state.update([_summary("sid-00", "CachedAlice")], now=1000)
+
+    detail = StoreGameDetail(app_id="367520", name="Hollow Knight")
+    fake_client = SimpleNamespace(
+        fetch_store_game_detail=AsyncMock(return_value=detail),
+        fetch_game_header=AsyncMock(return_value=b"header-bytes"),
+        get_player_summaries=AsyncMock(
+            return_value=[_summary(sid, f"Player-{sid}") for sid in all_ids[1:12]]
+        ),
+        fetch_avatar=AsyncMock(return_value=b"av"),
+        fetch_avatar_frame=AsyncMock(
+            side_effect=lambda sid: b"fr" if sid == "sid-00" else None
+        ),
+    )
+
+    card = await build_store_game_card(
+        "367520",
+        [*all_ids, "sid-other"],
+        owned_store,
+        steam_state,
+        fake_client,  # type: ignore[arg-type]
+    )
+    assert card is not None
+    assert card.total_owners == 15
+    assert len(card.owners) == MAX_STORE_OWNERS_DISPLAY == 12
+    assert card.owners[0].name == "CachedAlice"
+    assert card.owners[0].avatar_frame == b"fr"
+    assert card.owners[1].name == "Player-sid-01"
+    assert card.owners[1].avatar_frame is None
+    # sid-00 已在 SteamInfoState 缓存中，仅补查缺失的 11 人
+    fake_client.get_player_summaries.assert_awaited_once_with(all_ids[1:12])
+
+    # 详情返回 None 时直接短路
+    fake_client.fetch_store_game_detail = AsyncMock(return_value=None)
+    assert (
+        await build_store_game_card(
+            "999999",
+            all_ids,
+            owned_store,
+            steam_state,
+            fake_client,  # type: ignore[arg-type]
+        )
+        is None
+    )

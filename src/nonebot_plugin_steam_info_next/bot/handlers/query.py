@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+from nonebot.adapters import Event
 from nonebot.log import logger
 from nonebot_plugin_alconna import At, Image, Match, UniMessage
 from nonebot_plugin_uninfo import Uninfo
@@ -11,16 +12,28 @@ from nonebot_plugin_uniref import RefContext, encode_ref
 
 from ...infra.steam_client import SteamAPIUnavailable
 from ...models import PlayerSummary
-from ...services import build_friend_status_items, build_playtime_wall
-from ...utils import parse_steam_id, to_friend_code
+from ...services import (
+    build_friend_status_items,
+    build_playtime_wall,
+    build_store_game_card,
+)
+from ...utils import extract_store_app_id, parse_steam_id, to_friend_code
 from ..availability import extract_scene_display
-from ..runtime import get_renderer, get_steam_client, get_store
-from .depends import SceneGuard
+from ..runtime import (
+    get_owned_games_store,
+    get_renderer,
+    get_steam_client,
+    get_steam_state,
+    get_store,
+)
+from .depends import SceneGuard, SilentSceneGuard
 from .matcher import (
     steam_check_cmd,
+    steam_game_cmd,
     steam_help_cmd,
     steam_info_cmd,
     steam_list_cmd,
+    steam_store_link_cmd,
     steam_wall_cmd,
 )
 
@@ -34,6 +47,7 @@ Steam Info 命令列表：
 - steam check：查看当前群或频道的 Steam 好友状态图
 - steam info [<@用户|SteamID|好友代码>]：查看 Steam 个人主页卡片
 - steam wall [<@用户|SteamID|好友代码>]：查看 Steam 游玩时长拼图墙
+- steam game <游戏名|商店链接>：查看 Steam 游戏信息与价格
 - steam ignore [(add|del) <游戏名|AppID>]：查看或管理忽略播报的游戏列表（增删需管理员）
 - steam library [on|off]：查看或管理新游戏入库播报开关（开关需管理员）
 - steam (enable|disable)：启用或禁用播报（仅管理员）"""
@@ -171,4 +185,60 @@ async def wall_handle(
         await UniMessage("该账号游戏库中还没有可展示的游玩记录").finish()
 
     png_bytes = await get_renderer().render_playtime_wall(wall)
+    await UniMessage(Image(raw=png_bytes)).finish()
+
+
+@steam_game_cmd.handle(parameterless=[SceneGuard])
+async def game_handle(refs: RefContext, query: Match[UniMessage]) -> None:
+    raw_text = (
+        " ".join(query.result.extract_plain_text().split()) if query.available else ""
+    )
+    if not raw_text:
+        await UniMessage("未找到匹配的 Steam 游戏").finish()
+
+    client = get_steam_client()
+    app_id = extract_store_app_id(raw_text)
+    if app_id is None:
+        try:
+            app_id = await client.search_store_game(raw_text)
+        except SteamAPIUnavailable:
+            await UniMessage("获取 Steam 游戏信息失败").finish()
+        if app_id is None:
+            await UniMessage("未找到匹配的 Steam 游戏").finish()
+
+    card = await build_store_game_card(
+        app_id,
+        get_store().get_all_steam_ids(refs.scene_ref),
+        get_owned_games_store(),
+        get_steam_state(),
+        client,
+    )
+    if card is None:
+        await UniMessage("获取 Steam 游戏信息失败").finish()
+
+    png_bytes = await get_renderer().render_store_game(card)
+    await UniMessage(Image(raw=png_bytes)).finish()
+
+
+@steam_store_link_cmd.handle(parameterless=[SilentSceneGuard])
+async def store_link_handle(event: Event, refs: RefContext) -> None:
+    app_id = extract_store_app_id(event.get_plaintext())
+    if app_id is None:
+        return
+
+    try:
+        card = await build_store_game_card(
+            app_id,
+            get_store().get_all_steam_ids(refs.scene_ref),
+            get_owned_games_store(),
+            get_steam_state(),
+            get_steam_client(),
+        )
+        if card is None:
+            return
+        png_bytes = await get_renderer().render_store_game(card)
+    except Exception as exc:
+        logger.debug(f"被动解析 Steam 商店链接 {app_id} 失败，已静默忽略: {exc!r}")
+        return
+
     await UniMessage(Image(raw=png_bytes)).finish()
