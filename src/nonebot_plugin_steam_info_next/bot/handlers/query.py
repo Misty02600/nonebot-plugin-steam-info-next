@@ -8,7 +8,7 @@ from nonebot.adapters import Event
 from nonebot.log import logger
 from nonebot_plugin_alconna import At, Image, Match, UniMessage
 from nonebot_plugin_uninfo import Uninfo
-from nonebot_plugin_uniref import RefContext, encode_ref
+from nonebot_plugin_uniref import RefContext, RefUnavailableError, encode_ref
 
 from ...infra.steam_client import SteamAPIUnavailable
 from ...models import PlayerSummary
@@ -48,9 +48,9 @@ Steam Info 命令列表：
 - steam info [<@用户|SteamID|好友代码>]：查看 Steam 个人主页卡片
 - steam wall [<@用户|SteamID|好友代码>]：查看 Steam 游玩时长拼图墙
 - steam game <游戏名|商店链接>：查看 Steam 游戏信息与价格
-- steam ignore [(add|del) <游戏名|AppID>]：查看或管理忽略播报的游戏列表（增删需管理员）
-- steam library [on|off]：查看或管理新游戏入库播报开关（开关需管理员）
-- steam (enable|disable)：启用或禁用播报（仅管理员）"""
+- steam ignore [(add|del) <游戏名|AppID>]：查看或管理忽略播报的游戏列表（仅管理员）
+- steam play [on|off]：查看或管理游玩状态播报开关（仅管理员）
+- steam library [on|off]：查看或管理新游戏入库播报开关（仅管理员）"""
 
 
 @steam_help_cmd.handle()
@@ -120,7 +120,11 @@ async def _resolve_query_steam_id(
         if isinstance(value, At):
             if value.flag != "user":
                 await UniMessage("请 @ 具体群成员或输入 SteamID 或好友代码").finish()
-            bind_record = scene_store.get_bind(scene, refs.build_user_ref(value.target))
+            try:
+                target_user = refs.build_user_ref(value.target)
+            except (ValueError, RefUnavailableError):
+                await UniMessage("请 @ 具体群成员或输入 SteamID 或好友代码").finish()
+            bind_record = scene_store.get_bind(scene, target_user)
             if bind_record is None:
                 await UniMessage("该用户未绑定 SteamID").finish()
             return bind_record.steam_id

@@ -63,6 +63,7 @@ class SceneAvailability:
 
     def __init__(self) -> None:
         self.snapshots: dict[str, dict[SceneKind, set[str] | None]] = {}
+        self._pending_reachable: dict[str, dict[SceneKind, set[str]]] = {}
 
     async def initialize(self, bot: Bot) -> bool:
         """在 Bot 连接时记录该平台可达场景列表；同平台重连不重复拉取。"""
@@ -73,30 +74,40 @@ class SceneAvailability:
         by_kind: dict[SceneKind, set[str] | None] = {
             kind: None for kind, _ in _SUPPORTED_SCENE_TYPES
         }
-        self.snapshots[adapter_name] = by_kind
 
         interface = get_interface(bot)
         if interface is None:
             logger.warning(f"适配器 {adapter_name} 无法获取 Steam 场景列表，按未知处理")
-            return True
+        else:
+            for kind, scene_type in _SUPPORTED_SCENE_TYPES:
+                try:
+                    scenes = await interface.get_scenes(scene_type)
+                except Exception as exc:
+                    logger.warning(
+                        f"查询适配器 {adapter_name} Steam 场景列表失败，按未知处理: {exc!r}"
+                    )
+                    continue
+                matched = {scene.id for scene in scenes if scene.type == scene_type}
+                # 空列表无法区分“平台不支持该类型枚举”与“未加群”，统一视为未知不拦截。
+                by_kind[kind] = matched or None
 
-        for kind, scene_type in _SUPPORTED_SCENE_TYPES:
-            try:
-                scenes = await interface.get_scenes(scene_type)
-            except Exception as exc:
-                logger.warning(
-                    f"查询适配器 {adapter_name} Steam 场景列表失败，按未知处理: {exc!r}"
-                )
-                continue
-            matched = {scene.id for scene in scenes if scene.type == scene_type}
-            # 空列表无法区分“平台不支持该类型枚举”与“未加群”，统一视为未知不拦截。
-            by_kind[kind] = matched or None
+        # 合并初始化期间收到的运行期补录，再原子发布快照。
+        pending = self._pending_reachable.pop(adapter_name, None)
+        if pending:
+            for kind, scene_ids in pending.items():
+                known = by_kind.get(kind)
+                if known is not None:
+                    known.update(scene_ids)
+        self.snapshots[adapter_name] = by_kind
         return True
 
     def mark_reachable(self, adapter_name: str, kind: SceneKind, scene_id: str) -> None:
         """收到运行期群/频道命令时，将该场景补录进已有可达快照。"""
         by_kind = self.snapshots.get(adapter_name)
         if by_kind is None:
+            self._pending_reachable.setdefault(adapter_name, {}).setdefault(
+                kind, set()
+            ).add(scene_id)
             return
         known = by_kind.get(kind)
         if known is not None:
@@ -116,6 +127,6 @@ class SceneAvailability:
             except TargetUnavailableError:
                 continue
             snapshot = by_kind.get(scene.type)
-            if snapshot is None or target.id in snapshot:
+            if snapshot is None or scene.id in snapshot:
                 return bot, target
         return None

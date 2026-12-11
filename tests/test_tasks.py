@@ -70,7 +70,6 @@ def _fake_interface(scenes: list[SimpleNamespace], *, error: Exception | None = 
 def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, identities):
     from nonebot_plugin_steam_info_next.bot import availability as availability_mod
     from nonebot_plugin_steam_info_next.bot import tasks
-    from nonebot_plugin_steam_info_next.config import Config
     from nonebot_plugin_steam_info_next.infra.storage import OwnedGamesStore
     from nonebot_plugin_steam_info_next.services import SteamInfoState
 
@@ -96,10 +95,8 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
     cfg = SimpleNamespace(
         steam_api_key=["k1"],
         steam_broadcast_type="none",
-        steam_broadcast_send_delay=0.0,
-        steam_disable_broadcast_on_startup=False,
-        steam_default_ignored_games=list(Config().steam_default_ignored_games),
     )
+    monkeypatch.setattr(tasks, "BROADCAST_SEND_DELAY", 0.0)
     steam_client = SimpleNamespace(
         get_player_summaries=AsyncMock(return_value=[]),
         get_owned_games=AsyncMock(return_value=None),
@@ -247,8 +244,13 @@ async def test_discord_disconnect_does_not_clear_qq_baseline(
     r.client.get_player_summaries.return_value = [_summary()]
     await r.tasks.initialize_bot(r.qq)
     await r.tasks.initialize_bot(r.discord)
+    # 连接时仅初始化平台场景名单，不立即发 Steam API 请求
+    r.client.get_player_summaries.assert_not_awaited()
+    await r.tasks.run_cycle()
     assert r.refs.qq in r.tasks.baselines
     assert r.refs.discord in r.tasks.baselines
+    r.qq_send.assert_not_awaited()
+    r.discord_send.assert_not_awaited()
 
     # Discord 断线仅清理 Discord 基线，不影响 QQ 群下一轮正常播报
     await r.tasks.disconnect_bot(r.discord)
@@ -298,7 +300,7 @@ async def test_action_failed_and_mid_render_disable_cancel_safely(
     r.config.steam_broadcast_type = "part"
 
     async def disable_during_render(_items):
-        r.store.disable(r.refs.qq)
+        r.store.set_enabled(r.refs.qq, "play", False)
         return b"\x89PNGfake"
 
     r.renderer.render_play_changes = AsyncMock(side_effect=disable_during_render)
@@ -312,7 +314,7 @@ async def test_action_failed_and_mid_render_disable_cancel_safely(
     r.qq_send.assert_not_awaited()
 
 
-async def test_run_cycle_warmup_only_preserves_existing_baseline(
+async def test_new_scene_builds_baseline_silently_without_affecting_existing_scene(
     task_rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from nonebot_plugin_uninfo import SceneType
@@ -332,27 +334,25 @@ async def test_run_cycle_warmup_only_preserves_existing_baseline(
     await r.availability.initialize(r.qq)
 
     r.client.get_player_summaries.return_value = [_summary("steam-1")]
-    await r.tasks.run_cycle(warmup_only=True)
+    await r.tasks.run_cycle()
     assert r.refs.qq in r.tasks.baselines
     r.qq_send.assert_not_awaited()
 
-    # 新增场景预热时，不重复拉取已有基线场景，也不触发任何播报
+    # 新增场景首次进入轮询时仅静默建立基线；已有基线的旧场景正常比对并播报
     r.store.bind(r.refs.qq2, r.refs.user2, "steam-2")
-    r.client.get_player_summaries.reset_mock()
-    r.client.get_player_summaries.return_value = [_summary("steam-2", game="Balatro")]
-    await r.tasks.run_cycle(warmup_only=True)
-    r.client.get_player_summaries.assert_awaited_once_with(["steam-2"])
-    assert r.refs.qq2 in r.tasks.baselines
-    r.qq_send.assert_not_awaited()
-
-    # 下一轮正常轮询：已有基线场景对比出变化并播报，刚预热的场景不重播
     r.client.get_player_summaries.return_value = [
         _summary("steam-1", game="Elden Ring"),
         _summary("steam-2", game="Balatro"),
     ]
     await r.tasks.run_cycle()
+    assert r.refs.qq2 in r.tasks.baselines
     r.qq_send.assert_awaited_once()
     assert r.qq_send.await_args.kwargs["group_id"] == 1001
+
+    # 下一轮无变化时不重播
+    r.qq_send.reset_mock()
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
 
 
 async def test_mark_reachable_and_skipped_recovery_rebuilds_baseline_first(
@@ -530,7 +530,7 @@ async def test_run_cycle_stop_debounce_and_immediate_mode(
     assert "不玩了" in immediate_text
 
 
-async def test_broadcast_ignored_games_default_and_per_scene_isolation(
+async def test_broadcast_ignored_games_per_scene_isolation(
     task_rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from nonebot_plugin_uninfo import SceneType
@@ -559,14 +559,7 @@ async def test_broadcast_ignored_games_default_and_per_scene_isolation(
     await r.tasks.run_cycle()
     r.qq_send.assert_not_awaited()
 
-    # 空闲 -> 内置默认忽略工具：两群均不播报
-    r.client.get_player_summaries.return_value = [
-        _summary("steam-1", game="Wallpaper Engine", game_id="431960")
-    ]
-    await r.tasks.run_cycle()
-    r.qq_send.assert_not_awaited()
-
-    # 内置工具 -> 仅 A 群忽略的 VRChat：A 群不播报，B 群按开始玩 VRChat 播报
+    # 空闲 -> 仅 A 群忽略的 VRChat：A 群不播报，B 群按开始玩 VRChat 播报
     r.client.get_player_summaries.return_value = [
         _summary("steam-1", game="VRChat", game_id="438100")
     ]
@@ -795,11 +788,11 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
     r.store.bind(r.refs.qq, r.refs.user, "steam-1")
     r.store.bind(r.refs.qq, r.refs.user2, "steam-private")
     r.store.add_watch(r.refs.qq, "steam-down")
-    r.store.disable(r.refs.qq)
+    r.store.set_enabled(r.refs.qq, "play", False)
     r.store.add_ignored_game(r.refs.qq, "1245620")
     r.store.bind(r.refs.qq2, r.refs.user, "steam-1")
     # 2 群关闭新游戏入库播报
-    r.store.disable_owned_games(r.refs.qq2)
+    r.store.set_enabled(r.refs.qq2, "library", False)
 
     monkeypatch.setattr(
         r.availability_mod,
@@ -912,3 +905,139 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
     fallback_msg = r.qq_send.await_args.kwargs["message"]
     assert "steam-1 现在拥有了《Balatro》" in str(fallback_msg)
     assert not any(seg.type == "image" for seg in fallback_msg)
+
+
+async def test_disconnect_prunes_stale_state_and_reconnect_does_not_advance_debounce(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+
+    r = task_rig
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda bot: _fake_interface(
+            [SimpleNamespace(id="1001", type=SceneType.GROUP)]
+            if bot is r.qq
+            else [SimpleNamespace(id="1001", type=SceneType.CHANNEL_TEXT)]
+        ),
+    )
+
+    # 1. 单平台在玩期间断线，离线期间停玩后重连：不因陈旧防抖状态误报停玩
+    r.bots.pop(r.discord.self_id)
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Elden Ring")
+    ]
+    await r.tasks.initialize_bot(r.qq)
+    await r.tasks.run_cycle()
+    assert r.state.get_players(["steam-1"])[0].summary.game_name == "Elden Ring"
+
+    await r.tasks.disconnect_bot(r.qq)
+    r.bots.pop(r.qq.self_id)
+    assert r.state.get_players(["steam-1"]) == []
+
+    # 重连后玩家已停玩：首轮轮询静默建立空状态基线，下一轮也不应误报停玩
+    r.bots[r.qq.self_id] = r.qq
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
+    await r.tasks.initialize_bot(r.qq)
+    await r.tasks.run_cycle()
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+
+    # 2. 多平台共享玩家在玩时，第二平台重连不发额外请求也不推进停玩防抖次数
+    r.store.bind(r.refs.discord, r.refs.discord_user, "steam-1")
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game="Elden Ring")
+    ]
+    await r.tasks.run_cycle()
+    r.qq_send.reset_mock()
+    r.client.get_player_summaries.reset_mock()
+
+    r.bots[r.discord.self_id] = r.discord
+    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
+    await r.tasks.initialize_bot(r.discord)
+    r.client.get_player_summaries.assert_not_awaited()
+    # 常规第 1 轮空状态被防抖吸收，不播报停玩
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+    r.discord_send.assert_not_awaited()
+    # 连续第 2 轮空状态才确认停玩
+    await r.tasks.run_cycle()
+    r.qq_send.assert_awaited_once()
+    r.discord_send.assert_awaited_once()
+
+
+async def test_none_mode_skips_renderer_and_owned_cycle_isolates_send_errors(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from nonebot_plugin_uninfo import SceneType
+    from nonebot_plugin_uniref import SceneKind
+
+    from nonebot_plugin_steam_info_next.models import OwnedGame
+
+    r = task_rig
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    r.store.bind(r.refs.qq2, r.refs.user2, "steam-1")
+
+    # 1. Availability：initialize 期间的 mark_reachable 被保留，且按 scene.id 而非 target.id 匹配
+    init_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+
+    async def slow_get_scenes(scene_type=None):
+        init_started.set()
+        await allow_finish.wait()
+        if scene_type == SceneType.GROUP:
+            return [SimpleNamespace(id="1001", type=SceneType.GROUP)]
+        return []
+
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: SimpleNamespace(get_scenes=slow_get_scenes),
+    )
+    init_task = asyncio.create_task(r.availability.initialize(r.qq))
+    await init_started.wait()
+    # 初始化尚未完成时不会把未知场景误放行，同时 mark_reachable 会被暂存并在完成后合并
+    assert r.availability.resolve_delivery(r.refs.qq2, [r.qq]) is None
+    r.availability.mark_reachable("OneBot V11", SceneKind.GROUP, "1002")
+    allow_finish.set()
+    await init_task
+    assert r.availability.resolve_delivery(r.refs.qq, [r.qq]) is not None
+    assert r.availability.resolve_delivery(r.refs.qq2, [r.qq]) is not None
+
+    # 2. none 模式广播绝不调用 get_renderer()
+    def forbid_renderer():
+        raise AssertionError("none mode must not initialize renderer")
+
+    monkeypatch.setattr(r.tasks, "get_renderer", forbid_renderer)
+    delivery = r.availability.resolve_delivery(r.refs.qq, [r.qq])
+    assert delivery is not None
+    assert await r.tasks.broadcast_steam_info(
+        r.refs.qq,
+        [_tracked()],
+        [_tracked(game="Elden Ring")],
+        bot=delivery[0],
+        target=delivery[1],
+    )
+    monkeypatch.setattr(r.tasks, "get_renderer", lambda: r.renderer)
+
+    # 3. 入库播报：第一个群抛非 ActionFailed 异常（如 NetworkError/RuntimeError），第二个群仍正常投递
+    r.owned_store.merge_baseline("steam-1", ["367520"])
+    r.client.get_owned_games = AsyncMock(
+        return_value=[OwnedGame("367520", "HK"), OwnedGame("1245620", "ELDEN RING")]
+    )
+    delivered_groups: list[int] = []
+
+    async def flaky_send(api: str, **kwargs):
+        group_id = kwargs["group_id"]
+        if group_id == 1001:
+            raise RuntimeError("socket closed")
+        delivered_groups.append(group_id)
+        return {"message_id": 2}
+
+    r.qq_send.side_effect = flaky_send
+    await r.tasks.run_owned_games_cycle()
+    assert delivered_groups == [1002]

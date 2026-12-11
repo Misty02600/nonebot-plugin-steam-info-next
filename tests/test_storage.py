@@ -47,30 +47,30 @@ def test_scene_store_bind_watch_claim_and_reload(tmp_path: Path, identities) -> 
     )
     assert store.get_all_steam_ids(identities.discord) == ["76561198000000002"]
 
-    store.disable(identities.qq)
-    assert not store.is_enabled(identities.qq)
-    assert store.get_enabled_scenes() == [identities.discord]
+    store.set_enabled(identities.qq, "play", False)
+    assert not store.is_enabled(identities.qq, "play")
+    assert store.get_enabled_scenes("play") == [identities.discord]
 
     # 重新实例化后从磁盘无损还原（含 user_ref=None 的监听号）
     reloaded = SceneStore(path)
-    assert not reloaded.is_enabled(identities.qq)
+    assert not reloaded.is_enabled(identities.qq, "play")
     binds = reloaded.get_binds(identities.qq)
     assert len(binds) == 3
     watch = next(r for r in binds if r.steam_id == "76561198000000005")
     assert watch.user_ref is None
 
-    reloaded.enable(identities.qq)
-    assert reloaded.is_enabled(identities.qq)
+    reloaded.set_enabled(identities.qq, "play", True)
+    assert reloaded.is_enabled(identities.qq, "play")
 
-    removed_user = reloaded.remove_bind(identities.qq, identities.user)
+    removed_user = reloaded.unbind(identities.qq, identities.user)
     assert removed_user is not None
     assert removed_user.steam_id == "76561198000000002"
     assert reloaded.get_bind(identities.qq, identities.user) is None
 
-    removed_watch = reloaded.remove_bind_by_steam_id(identities.qq, "76561198000000005")
+    removed_watch = reloaded.unbind(identities.qq, "76561198000000005")
     assert removed_watch is not None
     assert removed_watch.user_ref is None
-    assert reloaded.remove_bind_by_steam_id(identities.qq, "76561198000000005") is None
+    assert reloaded.unbind(identities.qq, "76561198000000005") is None
 
 
 def test_scene_store_rejects_duplicate_steam_id_in_same_scene(
@@ -84,7 +84,7 @@ def test_scene_store_rejects_duplicate_steam_id_in_same_scene(
     scene_key = encode_ref(identities.qq)
     raw = json.dumps(
         {
-            "version": 2,
+            "version": 1,
             "scenes": {
                 scene_key: {
                     "binds": [
@@ -108,26 +108,18 @@ def test_scene_store_rejects_duplicate_steam_id_in_same_scene(
     assert path.read_bytes() == raw
 
 
-def test_scene_store_rejects_legacy_v1_file_without_modifying_it(
+def test_scene_store_rejects_invalid_schema_without_modifying_it(
     tmp_path: Path,
 ) -> None:
     from nonebot_plugin_steam_info_next.infra.storage import SceneStore
 
     path = tmp_path / "groups.json"
-    legacy_raw = json.dumps({"groups": {"1001": {"binds": []}}}).encode("utf-8")
-    path.write_bytes(legacy_raw)
+    invalid_raw = json.dumps({"groups": {"1001": {"binds": []}}}).encode("utf-8")
+    path.write_bytes(invalid_raw)
 
-    with pytest.raises(ValueError, match="离线转换"):
+    with pytest.raises(ValueError, match="Steam 配置文件格式无效"):
         SceneStore(path)
-    assert path.read_bytes() == legacy_raw
-
-
-def test_scene_store_rejects_unmigrated_legacy_files_in_dir(tmp_path: Path) -> None:
-    from nonebot_plugin_steam_info_next.infra.storage import SceneStore
-
-    (tmp_path / "bind_data.json.migrated").write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="发现旧 Steam 数据"):
-        SceneStore(tmp_path / "groups.json")
+    assert path.read_bytes() == invalid_raw
 
 
 def test_scene_store_ignored_games_compat_and_crud(tmp_path: Path, identities) -> None:
@@ -135,13 +127,13 @@ def test_scene_store_ignored_games_compat_and_crud(tmp_path: Path, identities) -
 
     from nonebot_plugin_steam_info_next.infra.storage import SceneStore
 
-    # 旧版 v2 文件无 ignored_games 字段时向后兼容加载
+    # 缺少 ignored_games 字段时向后兼容加载
     path = tmp_path / "groups.json"
     scene_key = encode_ref(identities.qq)
     path.write_bytes(
         json.dumps(
             {
-                "version": 2,
+                "version": 1,
                 "scenes": {
                     scene_key: {
                         "binds": [{"steam_id": "76561198000000001"}],
@@ -196,33 +188,32 @@ def test_scene_store_owned_games_toggle_and_owned_games_store(
     store = SceneStore(groups_path)
     store.bind(identities.qq, identities.user, "76561198000000001")
     store.bind(identities.qq2, identities.user2, "76561198000000002")
-    assert store.is_owned_games_enabled(identities.qq)
+    assert store.is_enabled(identities.qq, "library")
 
     # 禁用游玩状态播报不影响入库播报启用名单（两套开关彻底独立）
-    store.disable(identities.qq)
-    assert not store.is_enabled(identities.qq)
-    assert store.get_enabled_scenes() == [identities.qq2]
-    assert store.get_owned_games_enabled_scenes() == [identities.qq, identities.qq2]
+    store.set_enabled(identities.qq, "play", False)
+    assert not store.is_enabled(identities.qq, "play")
+    assert store.get_enabled_scenes("play") == [identities.qq2]
+    assert store.get_enabled_scenes("library") == [identities.qq, identities.qq2]
 
-    store.disable_owned_games(identities.qq)
-    assert not store.is_owned_games_enabled(identities.qq)
-    assert store.get_owned_games_enabled_scenes() == [identities.qq2]
+    store.set_enabled(identities.qq, "library", False)
+    assert not store.is_enabled(identities.qq, "library")
+    assert store.get_enabled_scenes("library") == [identities.qq2]
     reloaded = SceneStore(groups_path)
-    assert not reloaded.is_owned_games_enabled(identities.qq)
+    assert not reloaded.is_enabled(identities.qq, "library")
     saved_disabled = json.loads(groups_path.read_text(encoding="utf-8"))
-    assert saved_disabled["scenes"][encode_ref(identities.qq)]["enabled"] is False
+    assert saved_disabled["scenes"][encode_ref(identities.qq)]["play_enabled"] is False
     assert (
-        saved_disabled["scenes"][encode_ref(identities.qq)]["owned_games_enabled"]
-        is False
+        saved_disabled["scenes"][encode_ref(identities.qq)]["library_enabled"] is False
     )
 
-    reloaded.enable(identities.qq)
-    reloaded.enable_owned_games(identities.qq)
-    assert reloaded.is_enabled(identities.qq)
-    assert reloaded.is_owned_games_enabled(identities.qq)
+    reloaded.set_enabled(identities.qq, "play", True)
+    reloaded.set_enabled(identities.qq, "library", True)
+    assert reloaded.is_enabled(identities.qq, "play")
+    assert reloaded.is_enabled(identities.qq, "library")
     saved = json.loads(groups_path.read_text(encoding="utf-8"))
-    assert "enabled" not in saved["scenes"][encode_ref(identities.qq)]
-    assert "owned_games_enabled" not in saved["scenes"][encode_ref(identities.qq)]
+    assert "play_enabled" not in saved["scenes"][encode_ref(identities.qq)]
+    assert "library_enabled" not in saved["scenes"][encode_ref(identities.qq)]
 
     # OwnedGamesStore：首次建基线、只增不减合并、持久化与损坏回退
     owned_path = tmp_path / "owned_games.json"
@@ -249,3 +240,38 @@ def test_scene_store_owned_games_toggle_and_owned_games_store(
     owned_path.write_text("{broken json", encoding="utf-8")
     recovered = OwnedGamesStore(owned_path)
     assert not recovered.has_baseline("steam-1")
+
+
+def test_scene_store_rolls_back_on_save_failure_and_owned_baseline_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identities
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.storage import (
+        OwnedGamesStore,
+        SceneStore,
+    )
+
+    store = SceneStore(tmp_path / "groups.json")
+    store.bind(identities.qq, identities.user, "76561198000000001")
+    assert store.has_steam_id_anywhere("76561198000000001")
+    assert not store.has_steam_id_anywhere("76561198000000002")
+
+    def fail_save() -> None:
+        raise PermissionError("file locked")
+
+    monkeypatch.setattr(store, "_save", fail_save)
+    with pytest.raises(PermissionError):
+        store.bind(identities.qq, identities.user2, "76561198000000002")
+    with pytest.raises(PermissionError):
+        store.set_enabled(identities.qq, "play", False)
+    with pytest.raises(PermissionError):
+        store.unbind(identities.qq, identities.user)
+
+    # 写盘失败后内存状态完整回滚，不残留未持久化变更
+    assert store.get_all_steam_ids(identities.qq) == ["76561198000000001"]
+    assert store.is_enabled(identities.qq, "play")
+
+    owned = OwnedGamesStore(tmp_path / "owned.json")
+    owned.merge_baseline("76561198000000001", ["730"])
+    assert owned.remove_baseline("76561198000000001")
+    assert not owned.remove_baseline("76561198000000001")
+    assert not owned.has_baseline("76561198000000001")

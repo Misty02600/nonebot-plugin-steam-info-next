@@ -55,6 +55,7 @@ baselines: dict[SceneRef, _SceneBaseline] = {}
 skipped_scenes: set[SceneRef] = set()
 cycle_lock = asyncio.Lock()
 OWNED_GAMES_POLL_INTERVAL = 1800
+BROADCAST_SEND_DELAY = 2.0
 
 
 async def broadcast_steam_info(
@@ -67,14 +68,11 @@ async def broadcast_steam_info(
 ) -> bool:
     """比较单个场景的新旧好友状态并向已确认目标发送播报消息。"""
     scene_store = get_store()
-    if not scene_store.is_enabled(scene):
+    if not scene_store.is_enabled(scene, "play"):
         return False
 
     cfg = get_config()
-    ignored_games = [
-        *cfg.steam_default_ignored_games,
-        *scene_store.get_ignored_games(scene),
-    ]
+    ignored_games = scene_store.get_ignored_games(scene)
     filtered_old = filter_ignored_games(old_players, ignored_games)
     filtered_new = filter_ignored_games(new_players, ignored_games)
     changes = get_steam_state().compare(filtered_old, filtered_new)
@@ -84,7 +82,6 @@ async def broadcast_steam_info(
     now = time.time()
     text_content = format_play_changes(changes, now=now)
     client = get_steam_client()
-    renderer = get_renderer()
     image_bytes: bytes | None = None
 
     if cfg.steam_broadcast_type == "all":
@@ -96,7 +93,7 @@ async def broadcast_steam_info(
                 ),
                 client.fetch_scene_avatar(encode_ref(scene), avatar_url),
             )
-            image_bytes = await renderer.render_friends_status(
+            image_bytes = await get_renderer().render_friends_status(
                 parent_avatar, parent_name, friends
             )
         except Exception as exc:
@@ -107,14 +104,14 @@ async def broadcast_steam_info(
         try:
             play_items = await build_play_change_items(changes, client, now=now)
             if play_items:
-                image_bytes = await renderer.render_play_changes(play_items)
+                image_bytes = await get_renderer().render_play_changes(play_items)
         except Exception as exc:
             logger.warning(
                 f"渲染场景 {encode_ref(scene)} 状态变化卡片失败，降级为纯文本播报: {exc!r}"
             )
 
     # 渲染期间若被禁用，取消投递过期消息。
-    if not scene_store.is_enabled(scene):
+    if not scene_store.is_enabled(scene, "play"):
         return False
 
     uni_msg = (
@@ -134,7 +131,7 @@ async def broadcast_steam_info(
 def collect_scenes() -> list[_SceneSelection]:
     """筛选本轮可达且已启用的播报场景，同时清理失效基线。"""
     scene_store = get_store()
-    enabled = scene_store.get_enabled_scenes()
+    enabled = scene_store.get_enabled_scenes("play")
     skipped_scenes.intersection_update(enabled)
     online_bots = list(nonebot.get_bots().values())
     selected: list[_SceneSelection] = []
@@ -176,25 +173,23 @@ def collect_scenes() -> list[_SceneSelection]:
     return selected
 
 
-async def run_cycle(*, warmup_only: bool = False) -> None:
+async def run_cycle() -> None:
     """拉取当前可达场景的 Steam 状态，按场景独立推进基线并触发播报。
 
     Note:
         调用方需持有 ``cycle_lock``。基线在发送前推进，发送失败不会重复投递。
     """
-    all_selected = collect_scenes()
-    active_ids = {steam_id for item in all_selected for steam_id in item.steam_ids}
-    selected = [
-        item for item in all_selected if not warmup_only or item.scene not in baselines
-    ]
-    steam_ids = sorted({steam_id for item in selected for steam_id in item.steam_ids})
+    selected = collect_scenes()
+    active_ids = {steam_id for item in selected for steam_id in item.steam_ids}
+    steam_ids = sorted(active_ids)
     if not steam_ids:
+        # 全部场景停用或断线时同步裁剪状态缓存，避免恢复后把旧快照误报为停玩。
+        get_steam_state().prune(active_ids)
         return
 
     client = get_steam_client()
     steam_state = get_steam_state()
     scene_store = get_store()
-    cfg = get_config()
 
     summaries = [
         player
@@ -215,7 +210,7 @@ async def run_cycle(*, warmup_only: bool = False) -> None:
         delivery = availability.resolve_delivery(scene, online_bots)
         if (
             delivery is None
-            or not scene_store.is_enabled(scene)
+            or not scene_store.is_enabled(scene, "play")
             or delivery[0].adapter.get_name() != item.adapter_name
         ):
             baselines.pop(scene, None)
@@ -236,7 +231,7 @@ async def run_cycle(*, warmup_only: bool = False) -> None:
         current = list(merged.values())
         baselines[scene] = _SceneBaseline(item.adapter_name, current)
 
-        if previous is None or warmup_only:
+        if previous is None:
             continue
 
         bot, target = delivery
@@ -248,25 +243,37 @@ async def run_cycle(*, warmup_only: bool = False) -> None:
             logger.exception(f"处理场景 {encode_ref(scene)} Steam 播报失败: {exc!r}")
             continue
 
-        if sent and cfg.steam_broadcast_send_delay > 0 and index < len(selected) - 1:
-            await asyncio.sleep(cfg.steam_broadcast_send_delay)
+        if sent and BROADCAST_SEND_DELAY > 0 and index < len(selected) - 1:
+            await asyncio.sleep(BROADCAST_SEND_DELAY)
 
 
 async def initialize_bot(bot: Bot) -> None:
-    """Bot 连接时初始化本平台场景名单并按配置预热基线。"""
+    """Bot 连接时初始化本平台场景名单，后续由定时轮询静默建立基线。"""
     async with cycle_lock:
         await get_availability().initialize(bot)
-        if not get_config().steam_disable_broadcast_on_startup:
-            await run_cycle(warmup_only=True)
 
 
 async def disconnect_bot(bot: Bot) -> None:
-    """Bot 断线时仅清理该平台场景基线，重连首轮重新建立基线。"""
+    """Bot 断线时清理该平台场景基线，并裁剪不再由其他在线平台跟踪的玩家状态。"""
     async with cycle_lock:
         adapter_name = bot.adapter.get_name()
         for scene, baseline in list(baselines.items()):
             if baseline.adapter_name == adapter_name:
                 baselines.pop(scene)
+        remaining_bots = [
+            online
+            for online in nonebot.get_bots().values()
+            if online.adapter.get_name() != adapter_name
+        ]
+        scene_store = get_store()
+        availability = get_availability()
+        active_ids = {
+            steam_id
+            for scene in scene_store.get_enabled_scenes("play")
+            if availability.resolve_delivery(scene, remaining_bots) is not None
+            for steam_id in scene_store.get_all_steam_ids(scene)
+        }
+        get_steam_state().prune(active_ids)
 
 
 async def fetch_and_broadcast_steam_info() -> None:
@@ -293,7 +300,7 @@ async def run_owned_games_cycle() -> None:
     online_bots = list(nonebot.get_bots().values())
 
     selected: list[tuple[SceneRef, list[str], Bot, Target]] = []
-    for scene in scene_store.get_owned_games_enabled_scenes():
+    for scene in scene_store.get_enabled_scenes("library"):
         delivery = availability.resolve_delivery(scene, online_bots)
         if delivery is None:
             continue
@@ -315,6 +322,8 @@ async def run_owned_games_cycle() -> None:
     raw_additions: dict[str, list[OwnedGame]] = {}
     dirty = False
     for steam_id, current_games in zip(unique_ids, results, strict=True):
+        if isinstance(current_games, asyncio.CancelledError):
+            raise current_games
         if isinstance(current_games, SteamAPIUnavailable):
             logger.debug(
                 f"轮询 Steam 账号 {steam_id} 游戏库失败，跳过本轮: {current_games}"
@@ -424,9 +433,14 @@ async def run_owned_games_cycle() -> None:
                 f"向场景 {encode_ref(scene)} 发送 Steam 新游戏入库播报失败: {exc!r}"
             )
             continue
+        except Exception as exc:
+            logger.exception(
+                f"向场景 {encode_ref(scene)} 发送 Steam 新游戏入库播报异常: {exc!r}"
+            )
+            continue
 
-        if cfg.steam_broadcast_send_delay > 0 and index < len(selected) - 1:
-            await asyncio.sleep(cfg.steam_broadcast_send_delay)
+        if BROADCAST_SEND_DELAY > 0 and index < len(selected) - 1:
+            await asyncio.sleep(BROADCAST_SEND_DELAY)
 
 
 driver = nonebot.get_driver()

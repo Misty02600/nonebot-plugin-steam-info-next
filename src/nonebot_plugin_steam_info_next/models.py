@@ -18,16 +18,16 @@ class BindRecord(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True)
 class SceneConfig(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True):
     """单个群或文字频道的配置。"""
 
-    enabled: bool = True
-    owned_games_enabled: bool = True
+    play_enabled: bool = True
+    library_enabled: bool = True
     binds: list[BindRecord] = msgspec.field(default_factory=list)
     ignored_games: list[str] = msgspec.field(default_factory=list)
 
 
 class SceneDataStore(msgspec.Struct, forbid_unknown_fields=True):
-    """以规范 SceneRef 编码为键的配置根对象；旧版数据需离线转换。"""
+    """以规范 SceneRef 编码为键的配置根对象。"""
 
-    version: int = 2
+    version: int = 1
     scenes: dict[str, SceneConfig] = msgspec.field(default_factory=dict)
 
 

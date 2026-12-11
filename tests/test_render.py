@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
@@ -25,12 +27,7 @@ def _sample_header_bytes() -> bytes:
 def _make_renderer():
     from nonebot_plugin_steam_info_next.infra.render import SteamCardRenderer
 
-    fonts_dir = Path(__file__).resolve().parents[1] / "fonts"
-    return SteamCardRenderer(
-        light_font_path=fonts_dir / "MiSans-Light.ttf",
-        regular_font_path=fonts_dir / "MiSans-Regular.ttf",
-        bold_font_path=fonts_dir / "MiSans-Bold.ttf",
-    )
+    return SteamCardRenderer()
 
 
 async def test_render_friends_status_covers_all_sections() -> None:
@@ -146,7 +143,10 @@ async def test_render_play_changes_supports_three_states_frames_and_fallback() -
     assert len(stacked) > len(single_fallback)
 
 
-async def test_render_player_profile_and_missing_font_fallback(tmp_path: Path) -> None:
+async def test_render_player_profile_and_missing_font_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nonebot_plugin_steam_info_next.infra import render as render_mod
     from nonebot_plugin_steam_info_next.infra.render import SteamCardRenderer
     from nonebot_plugin_steam_info_next.models import (
         AchievementItem,
@@ -154,12 +154,9 @@ async def test_render_player_profile_and_missing_font_fallback(tmp_path: Path) -
         RecentGame,
     )
 
-    # 字体路径不存在时降级到内置默认字体，不崩溃
-    renderer = SteamCardRenderer(
-        light_font_path=tmp_path / "missing-light.ttf",
-        regular_font_path=tmp_path / "missing-regular.ttf",
-        bold_font_path=tmp_path / "missing-bold.ttf",
-    )
+    # 系统无可用中文字体时降级到内置默认字体，不崩溃
+    monkeypatch.setattr(render_mod, "_discover_system_font_files", lambda: [])
+    renderer = SteamCardRenderer()
     img = _sample_icon_bytes()
     profile = PlayerProfile(
         player_name="Misty",
@@ -433,3 +430,79 @@ async def test_render_store_game_with_and_without_itad_and_svg_chart() -> None:
     assert w_itad == 1080
     assert w_plain == 1080
     assert h_itad > h_plain
+    assert b'width="466"' in svg_bytes
+
+
+async def test_render_store_game_hides_discount_on_free_and_uses_ceil_days(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nonebot_plugin_steam_info_next.models import (
+        StoreGameCardData,
+        StoreGameDetail,
+    )
+
+    renderer = _make_renderer()
+    captured: list[dict[str, object]] = []
+    orig_render = renderer._render_sync
+
+    def spy_render(template_name: str, context: dict[str, object], **kwargs):
+        captured.append(dict(context))
+        return orig_render(template_name, context, **kwargs)
+
+    monkeypatch.setattr(renderer, "_render_sync", spy_render)
+    now_ts = 1796900000
+
+    # 1. 免费游戏即使带有打折升级包字段，也不应渲染折扣与原价
+    free_with_dlc_sale = StoreGameCardData(
+        detail=StoreGameDetail(
+            app_id="730",
+            name="CS2",
+            is_free=True,
+            discount_percent=50,
+            initial_price="¥100.00",
+            final_price="¥50.00",
+            discount_end_timestamp=now_ts + 86400 * 2,
+        )
+    )
+    await renderer.render_store_game(free_with_dlc_sale, now=now_ts)
+    assert captured[-1]["price_text"] == "免费开玩"
+    assert captured[-1]["discount_percent"] == 0
+    assert captured[-1]["initial_price"] is None
+    assert captured[-1]["discount_end"] is None
+
+    # 2. 整 86400 秒特惠剩余显示「特惠剩余 1 天」而非 2 天
+    exact_day = StoreGameCardData(
+        detail=StoreGameDetail(
+            app_id="367520",
+            name="Hollow Knight",
+            discount_percent=50,
+            initial_price="¥58.00",
+            final_price="¥29.00",
+            discount_end_timestamp=now_ts + 86400,
+        )
+    )
+    await renderer.render_store_game(exact_day, now=now_ts)
+    assert captured[-1]["discount_end"] == "特惠剩余 1 天"
+
+
+async def test_system_font_discovery_and_cjk_glyphs(tmp_path: Path) -> None:
+    from nonebot_plugin_steam_info_next.infra import render as render_mod
+    from nonebot_plugin_steam_info_next.infra.render import SteamCardRenderer
+    from nonebot_plugin_steam_info_next.models import StoreGameCardData, StoreGameDetail
+
+    # 1. 空文件或缺失字体路径会被安全跳过，不崩溃
+    empty_font = tmp_path / "empty.ttf"
+    empty_font.write_bytes(b"")
+    assert render_mod._load_font_resources([empty_font, tmp_path / "missing.ttf"]) == []
+
+    # 2. 真实中文渲染回归：系统具备中文字体时，两个不同中文标题不应退化为相同豆腐块
+    sys_files = render_mod._discover_system_font_files()
+    if sys_files:
+        sys_renderer = SteamCardRenderer()
+        png_a = await sys_renderer.render_store_game(
+            StoreGameCardData(detail=StoreGameDetail(app_id="1", name="黑神话悟空测试"))
+        )
+        png_b = await sys_renderer.render_store_game(
+            StoreGameCardData(detail=StoreGameDetail(app_id="1", name="天地玄黄宇宙洪"))
+        )
+        assert png_a != png_b

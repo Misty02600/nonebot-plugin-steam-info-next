@@ -6,7 +6,7 @@ html,
 body {
   margin: 0;
   padding: 0;
-  font-family: MiSans, sans-serif;
+  font-family: "AppFont", sans-serif;
   color: #ffffff;
 }
 
@@ -1296,7 +1296,7 @@ body {
 }
 
 .store-chart-img {
-  width: 468px;
+  width: 466px;
   height: 108px;
   display: block;
 }

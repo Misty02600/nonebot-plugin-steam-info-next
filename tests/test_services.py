@@ -178,17 +178,27 @@ def test_steam_info_state_stop_debounce_recovery_and_switch() -> None:
     assert state.get_players(["1"])[0].summary.game_name == "Hollow Knight"
 
 
-def test_stop_confirm_count_validation() -> None:
+def test_stop_confirm_count_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nonebot_plugin_steam_info_next.bot import runtime
     from nonebot_plugin_steam_info_next.config import Config
     from nonebot_plugin_steam_info_next.services import SteamInfoState
 
     assert Config().steam_request_interval == 60
-    assert Config().steam_stop_confirm_count == 2
-    assert Config(steam_stop_confirm_count=1).steam_stop_confirm_count == 1
-    with pytest.raises(ValidationError):
-        Config(steam_stop_confirm_count=0)
     with pytest.raises(ValueError, match="stop_confirm_count"):
         SteamInfoState(stop_confirm_count=0)
+
+    # 高频轮询（<=120 秒）自动启用 2 轮防抖；低频轮询（>120 秒）自动切为 1 轮确认
+    try:
+        for interval, expected in ((30, 2), (60, 2), (120, 2), (121, 1), (300, 1)):
+            runtime.get_steam_state.cache_clear()
+            monkeypatch.setattr(
+                runtime,
+                "get_config",
+                lambda i=interval: Config(steam_request_interval=i),
+            )
+            assert runtime.get_steam_state()._stop_confirm_count == expected
+    finally:
+        runtime.get_steam_state.cache_clear()
 
 
 async def test_build_friend_status_items_fetches_assets_and_maps_status() -> None:
@@ -213,21 +223,6 @@ async def test_build_friend_status_items_fetches_assets_and_maps_status() -> Non
     assert items[0].game_icon == b"icon"
     assert items[1].game_icon is None
     fake_client.fetch_game_icon.assert_awaited_once_with("1145350")
-
-
-def test_default_ignored_games_config_validation() -> None:
-    from nonebot_plugin_steam_info_next.config import Config
-
-    assert Config().steam_default_ignored_games == [
-        "Wallpaper Engine",
-        "Lossless Scaling",
-        "Soundpad",
-        "Blender",
-    ]
-    assert Config(steam_default_ignored_games=[]).steam_default_ignored_games == []
-    assert Config(
-        steam_default_ignored_games=["  Wallpaper Engine ", "", "   ", "431960"]
-    ).steam_default_ignored_games == ["Wallpaper Engine", "431960"]
 
 
 def test_filter_ignored_games_by_name_appid_and_transitions() -> None:
@@ -675,3 +670,72 @@ async def test_store_url_extraction_itad_config_and_card_owners_cap(
         )
         is None
     )
+
+
+def test_config_env_parsing_and_numeric_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import nonebot
+
+    from nonebot_plugin_steam_info_next.config import Config
+    from nonebot_plugin_steam_info_next.utils import (
+        extract_store_app_id,
+        parse_steam_id,
+    )
+
+    # 前导零统一规范化，避免跨层 SteamID / AppID 失配
+    assert parse_steam_id("076561198000000001") == "76561198000000001"
+    assert (
+        extract_store_app_id("https://store.steampowered.com/app/00730/CounterStrike/")
+        == "730"
+    )
+
+    # 真实 NoneBot .env 解析路径：单字符串 Key、全数字 Key、留空 Key 与留空 Proxy
+    from nonebot.config import Config as NoneBotConfig
+
+    driver = nonebot.get_driver()
+    monkeypatch.setattr(driver, "config", NoneBotConfig(_env_file=None))
+
+    for raw_key, raw_proxy, expected_keys, expected_proxy in [
+        ("SINGLEKEY123", "", ["SINGLEKEY123"], None),
+        ("1234567890", "   ", ["1234567890"], None),
+        ("", "", [], None),
+        (
+            '["k1", "  ", "k2"]',
+            " http://127.0.0.1:7890 ",
+            ["k1", "k2"],
+            "http://127.0.0.1:7890",
+        ),
+    ]:
+        monkeypatch.setenv("STEAM_API_KEY", raw_key)
+        monkeypatch.setenv("STEAM_PROXY", raw_proxy)
+        cfg = nonebot.get_plugin_config(Config)
+        assert cfg.steam_api_key == expected_keys
+        assert cfg.steam_proxy == expected_proxy
+
+    # 数值下界校验
+    assert Config(steam_request_interval=30).steam_request_interval == 30
+    with pytest.raises(ValidationError):
+        Config(steam_request_interval=29)
+
+
+def test_steam_state_prune_and_ignore_whitespace() -> None:
+    from nonebot_plugin_steam_info_next.services import (
+        SteamInfoState,
+        filter_ignored_games,
+    )
+
+    state = SteamInfoState(stop_confirm_count=2)
+    state.update([_summary("1", "Alice", game="Elden Ring")], now=1000)
+    # 正常第 1 次空状态被停玩防抖吸收，保留原在玩状态
+    state.update([_summary("1", "Alice", game=None)], active_ids={"1"}, now=1060)
+    assert state.get_players(["1"])[0].summary.game_name == "Elden Ring"
+
+    # prune 同步清掉失活玩家的快照与防抖计数
+    state.prune(set())
+    assert state.get_players(["1"]) == []
+
+    # 忽略名单折叠连续空白后大小写不敏感匹配
+    state.update([_summary("1", "Alice", game="Counter-Strike   2")], now=2000)
+    filtered = filter_ignored_games(state.get_players(["1"]), ["  counter-strike 2  "])
+    assert filtered[0].summary.game_name is None

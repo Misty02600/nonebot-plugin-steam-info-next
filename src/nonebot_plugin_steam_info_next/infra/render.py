@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
+import shutil
+import subprocess
+import sys
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -152,7 +156,7 @@ def build_price_chart_svg(
     if y_max <= y_min:
         y_max = y_min + 10.0
 
-    w, h = 468, 108
+    w, h = 466, 108
     left, right, top, bottom = 42, 6, 10, 10
     plot_w = w - left - right
     plot_h = h - top - bottom
@@ -244,22 +248,99 @@ def build_price_chart_svg(
     return svg.encode("utf-8"), x_labels, " · ".join(legend_parts)
 
 
-def _load_font_resources(
-    light_path: Path, regular_path: Path, bold_path: Path
-) -> list[FontResource]:
-    """按配置路径读取字体文件；缺失时记录告警并退回内置默认字体。"""
-    specs = (
-        (light_path, 300),
-        (regular_path, 400),
-        (bold_path, 700),
-    )
+_PRIMARY_FONT_FAMILY = "AppFont"
+_FONT_SUFFIXES = frozenset({".ttf", ".otf", ".ttc", ".otc", ".woff2", ".woff"})
+
+
+def _discover_system_font_files() -> list[Path]:
+    """按操作系统探测常见中文字体作为回退，Linux 优先复用 fontconfig（fc-match）。"""
+    if sys.platform == "win32":
+        fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        yahei = [
+            path
+            for name in ("msyhl.ttc", "msyh.ttc", "msyhbd.ttc")
+            if (path := fonts_dir / name).is_file()
+        ]
+        if yahei:
+            return yahei
+        for name in ("simhei.ttf", "simsun.ttc", "Deng.ttf", "Dengb.ttf"):
+            if (path := fonts_dir / name).is_file():
+                return [path]
+        return []
+
+    if sys.platform == "darwin":
+        for raw in (
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ):
+            if (path := Path(raw)).is_file():
+                return [path]
+        return []
+
+    # Linux / POSIX：优先通过 fontconfig 匹配简中无衬线常规与粗体字体。
+    fc_match = shutil.which("fc-match")
+    if fc_match:
+        found: list[Path] = []
+        seen: set[Path] = set()
+        for pattern in ("sans-serif:lang=zh-cn", "sans-serif:lang=zh-cn:weight=bold"):
+            try:
+                proc = subprocess.run(
+                    [fc_match, "-f", "%{file}\n", pattern],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                break
+            raw_path = proc.stdout.strip()
+            if raw_path:
+                candidate = Path(raw_path)
+                if (
+                    candidate.is_file()
+                    and candidate.suffix.lower() in _FONT_SUFFIXES
+                    and candidate not in seen
+                ):
+                    seen.add(candidate)
+                    found.append(candidate)
+        if found:
+            return found
+
+    for raw in (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    ):
+        if (path := Path(raw)).is_file():
+            return [path]
+    return []
+
+
+def _load_font_resources(font_files: Sequence[Path]) -> list[FontResource]:
+    """读取字体字节并注册为同一主字体族，由 takumi-py 自动识别文件内字重元数据。"""
     resources: list[FontResource] = []
-    for path, weight in specs:
-        if not path.is_file():
-            logger.warning(f"未找到字体文件 {path}，将跳过字重 {weight} 注册")
+    for path in font_files:
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            logger.warning(f"读取字体文件 {path} 失败，已跳过: {exc!r}")
+            continue
+        if not data:
+            logger.warning(f"字体文件 {path} 为空，已跳过")
             continue
         resources.append(
-            FontResource(data=path.read_bytes(), name="MiSans", weight=weight)
+            FontResource(
+                data=data,
+                name=_PRIMARY_FONT_FAMILY,
+                generic_family="sans-serif",
+            )
         )
     return resources
 
@@ -271,15 +352,16 @@ class SteamCardRenderer:
     ``asyncio.to_thread`` 卸载同步原生渲染，避免阻塞事件循环。
     """
 
-    def __init__(
-        self,
-        *,
-        light_font_path: Path,
-        regular_font_path: Path,
-        bold_font_path: Path,
-    ) -> None:
-        fonts = _load_font_resources(light_font_path, regular_font_path, bold_font_path)
-        self._font_families = ["MiSans", "sans-serif"] if fonts else ["sans-serif"]
+    def __init__(self) -> None:
+        font_files = _discover_system_font_files()
+        if not font_files:
+            logger.warning(
+                "未找到可用系统中文字体，中文可能显示异常；Linux 请安装中文字体（如 fonts-noto-cjk）"
+            )
+        fonts = _load_font_resources(font_files)
+        self._font_families = (
+            [_PRIMARY_FONT_FAMILY, "sans-serif"] if fonts else ["sans-serif"]
+        )
         self._renderer = Renderer(
             load_default_fonts=True,
             fonts=fonts or None,
@@ -713,13 +795,15 @@ class SteamCardRenderer:
             header_src = "asset://default_header_image.jpg"
 
         # 价格通栏文案与色系
+        show_discount = False
         if detail.coming_soon and not detail.final_price:
             price_text, price_class = "即将推出", "store-price-coming"
         elif detail.is_free:
             price_text, price_class = "免费开玩", "store-price-free"
         elif detail.final_price:
             price_text = detail.final_price
-            price_class = "store-price-sale" if detail.discount_percent > 0 else ""
+            show_discount = detail.discount_percent > 0
+            price_class = "store-price-sale" if show_discount else ""
         else:
             price_text, price_class = "暂无国区定价", "store-price-muted"
 
@@ -757,14 +841,14 @@ class SteamCardRenderer:
         # 特惠剩余时间
         discount_end: str | None = None
         if (
-            detail.discount_percent > 0
+            show_discount
             and detail.discount_end_timestamp is not None
             and detail.discount_end_timestamp > now_ts
         ):
             remaining = detail.discount_end_timestamp - now_ts
             prefix = "剩余" if hist_badge else "特惠剩余"
             if remaining >= 86400:
-                days = int(remaining // 86400) + 1
+                days = math.ceil(remaining / 86400)
                 discount_end = f"{prefix} {days} 天"
             else:
                 hours = max(1, int(remaining // 3600))
@@ -874,8 +958,8 @@ class SteamCardRenderer:
             "header_src": header_src,
             "price_text": price_text,
             "price_class": price_class,
-            "discount_percent": detail.discount_percent,
-            "initial_price": detail.initial_price,
+            "discount_percent": detail.discount_percent if show_discount else 0,
+            "initial_price": detail.initial_price if show_discount else None,
             "hist_badge": hist_badge,
             "hist_badge_new": hist_badge_new,
             "discount_end": discount_end,

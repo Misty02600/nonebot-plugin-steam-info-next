@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -44,6 +44,18 @@ class SteamInfoState:
         self._players: dict[str, TrackedPlayer] = {}
         # steam_id -> (连续未上报游戏的次数, 首次缺失时的时间戳)
         self._pending_stops: dict[str, tuple[int, int]] = {}
+
+    def prune(self, active_ids: Collection[str]) -> None:
+        """移除不再属于活跃跟踪范围的玩家快照与停玩防抖计数。"""
+        active = set(active_ids)
+        self._players = {
+            sid: tracked for sid, tracked in self._players.items() if sid in active
+        }
+        self._pending_stops = {
+            sid: pending
+            for sid, pending in self._pending_stops.items()
+            if sid in active
+        }
 
     def update(
         self,
@@ -151,14 +163,18 @@ def filter_ignored_games(
     ignored_games: Sequence[str],
 ) -> list[TrackedPlayer]:
     """将命中忽略名单的玩家快照视为未在游玩，用于按场景过滤自动播报。"""
-    ignored = {item.strip().casefold() for item in ignored_games if item.strip()}
+    ignored = {
+        cleaned.casefold()
+        for item in ignored_games
+        if (cleaned := " ".join(item.split()))
+    }
     if not ignored:
         return list(players)
 
     filtered: list[TrackedPlayer] = []
     for player in players:
-        game_name = (player.summary.game_name or "").strip().casefold()
-        game_id = (player.summary.game_id or "").strip().casefold()
+        game_name = " ".join((player.summary.game_name or "").split()).casefold()
+        game_id = " ".join((player.summary.game_id or "").split()).casefold()
         if (game_name and game_name in ignored) or (game_id and game_id in ignored):
             filtered.append(
                 TrackedPlayer(

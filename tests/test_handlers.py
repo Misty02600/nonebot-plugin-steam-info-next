@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import nonebot
@@ -40,11 +40,12 @@ def _all_matchers():
         m.steam_ignore_cmd,
         m.steam_ignore_add_cmd,
         m.steam_ignore_del_cmd,
+        m.steam_play_cmd,
+        m.steam_play_on_cmd,
+        m.steam_play_off_cmd,
         m.steam_library_cmd,
         m.steam_library_on_cmd,
         m.steam_library_off_cmd,
-        m.steam_enable_cmd,
-        m.steam_disable_cmd,
         m.steam_store_link_cmd,
     ]
 
@@ -244,8 +245,8 @@ async def test_bind_add_and_unbind_commands(
     assert known_groups is not None
     assert "1001" in known_groups
     # 等待绑定后后台静默基线任务落盘
-    if bind_mod._background_tasks:
-        await asyncio.gather(*list(bind_mod._background_tasks))
+    if runtime.background_tasks:
+        await asyncio.gather(*list(runtime.background_tasks))
     assert owned_store.get_known_ids("76561197960278073") == {"367520"}
 
     # 管理员追加监听号（含 API 不可用降级保存）
@@ -341,7 +342,7 @@ async def test_bind_add_and_unbind_commands(
         ctx.should_finished(m.steam_unbind_cmd)
 
 
-async def test_enable_and_disable_commands_enforce_admin_permission(
+async def test_play_command_view_on_off_and_permissions(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
 ) -> None:
     from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
@@ -349,59 +350,90 @@ async def test_enable_and_disable_commands_enforce_admin_permission(
 
     monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
 
-    async with app.test_matcher(
-        [m.steam_cmd, m.steam_enable_cmd, m.steam_disable_cmd]
-    ) as ctx:
+    async with app.test_matcher(_all_matchers()) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
 
-        member_disable = fake_group_message_event_v11(
-            message=Message("steam disable"),
+        # 普通成员查看与开关均被拦截
+        member_view = fake_group_message_event_v11(
+            message=Message("steam play"),
             group_id=1001,
             user_id=42,
             sender={"user_id": 42, "nickname": "member", "role": "member"},
         )
-        ctx.receive_event(bot, member_disable)
+        ctx.receive_event(bot, member_view)
         _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(
-            member_disable, Message("仅管理员可以使用该命令"), result=None
+            member_view, Message("仅管理员可以使用该命令"), result=None
         )
-        ctx.should_finished(m.steam_disable_cmd)
+        ctx.should_finished(m.steam_play_cmd)
 
-        admin_disable = fake_group_message_event_v11(
-            message=Message("steam disable"),
-            group_id=1001,
-            user_id=99,
-            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
-        )
-        ctx.receive_event(bot, admin_disable)
-        _expect_group_session(ctx, 1001, 99)
-        ctx.should_call_send(admin_disable, Message("已禁用 Steam 播报"), result=None)
-        ctx.should_finished(m.steam_disable_cmd)
-
-        member_enable = fake_group_message_event_v11(
-            message=Message("steam enable"),
+        member_off = fake_group_message_event_v11(
+            message=Message("steam play off"),
             group_id=1001,
             user_id=42,
             sender={"user_id": 42, "nickname": "member", "role": "member"},
         )
-        ctx.receive_event(bot, member_enable)
-        ctx.should_call_send(
-            member_enable, Message("仅管理员可以使用该命令"), result=None
-        )
-        ctx.should_finished(m.steam_enable_cmd)
+        ctx.receive_event(bot, member_off)
+        ctx.should_call_send(member_off, Message("仅管理员可以使用该命令"), result=None)
+        ctx.should_finished(m.steam_play_off_cmd)
 
-        admin_enable = fake_group_message_event_v11(
-            message=Message("steam enable"),
+        # 管理员查看默认开启 -> 关闭 -> 查看已关闭 -> 重新开启
+        admin_view = fake_group_message_event_v11(
+            message=Message("steam play"),
             group_id=1001,
             user_id=99,
             sender={"user_id": 99, "nickname": "admin", "role": "admin"},
         )
-        ctx.receive_event(bot, admin_enable)
-        ctx.should_call_send(admin_enable, Message("已启用 Steam 播报"), result=None)
-        ctx.should_finished(m.steam_enable_cmd)
+        ctx.receive_event(bot, admin_view)
+        _expect_group_session(ctx, 1001, 99)
+        ctx.should_call_send(admin_view, Message("当前游玩状态播报已开启"), result=None)
+        ctx.should_finished(m.steam_play_cmd)
 
-    assert scene_store.is_enabled(identities.qq) is True
+        admin_off = fake_group_message_event_v11(
+            message=Message("steam play off"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_off)
+        ctx.should_call_send(admin_off, Message("已关闭游玩状态播报"), result=None)
+        ctx.should_finished(m.steam_play_off_cmd)
+
+        admin_view_off = fake_group_message_event_v11(
+            message=Message("steam play"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_view_off)
+        ctx.should_call_send(
+            admin_view_off, Message("当前游玩状态播报已关闭"), result=None
+        )
+        ctx.should_finished(m.steam_play_cmd)
+
+        admin_on = fake_group_message_event_v11(
+            message=Message("steam play on"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_on)
+        ctx.should_call_send(admin_on, Message("已开启游玩状态播报"), result=None)
+        ctx.should_finished(m.steam_play_on_cmd)
+
+        # 已移除的 enable/disable 不再匹配
+        for legacy in ("steam enable", "steam disable"):
+            legacy_evt = fake_group_message_event_v11(
+                message=Message(legacy),
+                group_id=1001,
+                user_id=99,
+                sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+            )
+            ctx.receive_event(bot, legacy_evt)
+            ctx.should_not_pass_rule(m.steam_cmd)
+
+    assert scene_store.is_enabled(identities.qq, "play") is True
 
 
 async def test_list_check_and_info_commands(
@@ -564,20 +596,15 @@ async def test_ignore_games_command_view_add_del_and_permissions(
 ) -> None:
     from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
     from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
-    from nonebot_plugin_steam_info_next.config import Config
 
-    cfg = SimpleNamespace(
-        steam_default_ignored_games=list(Config().steam_default_ignored_games)
-    )
     monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
-    monkeypatch.setattr(manage_mod, "get_config", lambda: cfg)
 
     # 全量 matcher 同时挂载，确保 steam ignore add/del 不会双重触发 steam ignore 查看
     async with app.test_matcher(_all_matchers()) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
 
-        # 普通群员可查看默认忽略列表
+        # 非管理员查看/添加/删除均受 AdminGuard 拦截，且不触发查看列表
         member_view = fake_group_message_event_v11(
             message=Message("steam ignore"),
             group_id=1001,
@@ -587,8 +614,22 @@ async def test_ignore_games_command_view_add_del_and_permissions(
         ctx.receive_event(bot, member_view)
         _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(
-            member_view,
-            Message("默认忽略：Wallpaper Engine、Lossless Scaling、Soundpad、Blender"),
+            member_view, Message("仅管理员可以使用该命令"), result=None
+        )
+        ctx.should_finished(m.steam_ignore_cmd)
+
+        # 管理员查看空忽略列表
+        admin_view = fake_group_message_event_v11(
+            message=Message("steam ignore"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_view)
+        _expect_group_session(ctx, 1001, 99)
+        ctx.should_call_send(
+            admin_view,
+            Message("当前没有忽略的游戏"),
             result=None,
         )
         ctx.should_finished(m.steam_ignore_cmd)
@@ -633,7 +674,6 @@ async def test_ignore_games_command_view_add_del_and_permissions(
             sender={"user_id": 99, "nickname": "admin", "role": "admin"},
         )
         ctx.receive_event(bot, admin_add_spaced)
-        _expect_group_session(ctx, 1001, 99)
         ctx.should_call_send(
             admin_add_spaced, Message("已忽略游戏：Counter-Strike 2"), result=None
         )
@@ -652,19 +692,6 @@ async def test_ignore_games_command_view_add_del_and_permissions(
         )
         ctx.should_finished(m.steam_ignore_add_cmd)
 
-        # 添加默认名单中的游戏（完整保留空格）
-        admin_add_default = fake_group_message_event_v11(
-            message=Message("steam ignore add Wallpaper Engine"),
-            group_id=1001,
-            user_id=99,
-            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
-        )
-        ctx.receive_event(bot, admin_add_default)
-        ctx.should_call_send(
-            admin_add_default, Message("该游戏已在默认忽略列表中"), result=None
-        )
-        ctx.should_finished(m.steam_ignore_add_cmd)
-
         # 紧随其后的普通消息不应触发任何命令
         casual_msg = fake_group_message_event_v11(
             message=Message("大家好"),
@@ -675,20 +702,17 @@ async def test_ignore_games_command_view_add_del_and_permissions(
         ctx.receive_event(bot, casual_msg)
         ctx.should_not_pass_rule(m.steam_cmd)
 
-        # 查看同时包含默认与本群列表
-        view_both = fake_group_message_event_v11(
+        # 管理员查看已忽略列表
+        view_list = fake_group_message_event_v11(
             message=Message("steam ignore"),
             group_id=1001,
-            user_id=42,
-            sender={"user_id": 42, "nickname": "member", "role": "member"},
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
         )
-        ctx.receive_event(bot, view_both)
+        ctx.receive_event(bot, view_list)
         ctx.should_call_send(
-            view_both,
-            Message(
-                "默认忽略：Wallpaper Engine、Lossless Scaling、Soundpad、Blender\n"
-                "本群忽略：Counter-Strike 2"
-            ),
+            view_list,
+            Message("当前忽略的游戏：Counter-Strike 2"),
             result=None,
         )
         ctx.should_finished(m.steam_ignore_cmd)
@@ -703,21 +727,6 @@ async def test_ignore_games_command_view_add_del_and_permissions(
         ctx.receive_event(bot, admin_del_spaced)
         ctx.should_call_send(
             admin_del_spaced, Message("已移除忽略游戏：Counter-Strike 2"), result=None
-        )
-        ctx.should_finished(m.steam_ignore_del_cmd)
-
-        # 删除默认名单中的游戏给出配置提示（完整保留空格）
-        admin_del_default = fake_group_message_event_v11(
-            message=Message("steam ignore del Wallpaper Engine"),
-            group_id=1001,
-            user_id=99,
-            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
-        )
-        ctx.receive_event(bot, admin_del_default)
-        ctx.should_call_send(
-            admin_del_default,
-            Message("该游戏在默认忽略列表中，请通过配置调整"),
-            result=None,
         )
         ctx.should_finished(m.steam_ignore_del_cmd)
 
@@ -736,21 +745,6 @@ async def test_ignore_games_command_view_add_del_and_permissions(
 
     assert scene_store.get_ignored_games(identities.qq) == []
 
-    # 默认与本群列表均为空时
-    cfg.steam_default_ignored_games = []
-    async with app.test_matcher([m.steam_cmd, m.steam_ignore_cmd]) as ctx:
-        adapter = nonebot.get_adapter(Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter)
-        view_empty = fake_group_message_event_v11(
-            message=Message("steam ignore"),
-            group_id=1001,
-            user_id=42,
-            sender={"user_id": 42, "nickname": "member", "role": "member"},
-        )
-        ctx.receive_event(bot, view_empty)
-        ctx.should_call_send(view_empty, Message("当前没有忽略的游戏"), result=None)
-        ctx.should_finished(m.steam_ignore_cmd)
-
 
 async def test_library_command_view_on_off_and_permissions(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
@@ -764,7 +758,7 @@ async def test_library_command_view_on_off_and_permissions(
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
 
-        # 默认开启，普通成员可查看状态
+        # 普通成员不能查看也不能关闭
         member_view = fake_group_message_event_v11(
             message=Message("steam library"),
             group_id=1001,
@@ -774,11 +768,10 @@ async def test_library_command_view_on_off_and_permissions(
         ctx.receive_event(bot, member_view)
         _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(
-            member_view, Message("当前新游戏入库播报已开启"), result=None
+            member_view, Message("仅管理员可以使用该命令"), result=None
         )
         ctx.should_finished(m.steam_library_cmd)
 
-        # 普通成员不能关闭
         member_off = fake_group_message_event_v11(
             message=Message("steam library off"),
             group_id=1001,
@@ -789,7 +782,20 @@ async def test_library_command_view_on_off_and_permissions(
         ctx.should_call_send(member_off, Message("仅管理员可以使用该命令"), result=None)
         ctx.should_finished(m.steam_library_off_cmd)
 
-        # 管理员关闭后查看状态，再重新开启
+        # 管理员查看默认状态、关闭后再查看并重新开启
+        admin_view = fake_group_message_event_v11(
+            message=Message("steam library"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_view)
+        _expect_group_session(ctx, 1001, 99)
+        ctx.should_call_send(
+            admin_view, Message("当前新游戏入库播报已开启"), result=None
+        )
+        ctx.should_finished(m.steam_library_cmd)
+
         admin_off = fake_group_message_event_v11(
             message=Message("steam library off"),
             group_id=1001,
@@ -797,15 +803,14 @@ async def test_library_command_view_on_off_and_permissions(
             sender={"user_id": 99, "nickname": "admin", "role": "admin"},
         )
         ctx.receive_event(bot, admin_off)
-        _expect_group_session(ctx, 1001, 99)
         ctx.should_call_send(admin_off, Message("已关闭新游戏入库播报"), result=None)
         ctx.should_finished(m.steam_library_off_cmd)
 
         view_off = fake_group_message_event_v11(
             message=Message("steam library"),
             group_id=1001,
-            user_id=42,
-            sender={"user_id": 42, "nickname": "member", "role": "member"},
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
         )
         ctx.receive_event(bot, view_off)
         ctx.should_call_send(view_off, Message("当前新游戏入库播报已关闭"), result=None)
@@ -821,15 +826,18 @@ async def test_library_command_view_on_off_and_permissions(
         ctx.should_call_send(admin_on, Message("已开启新游戏入库播报"), result=None)
         ctx.should_finished(m.steam_library_on_cmd)
 
-    assert scene_store.is_owned_games_enabled(identities.qq)
+    assert scene_store.is_enabled(identities.qq, "library")
 
     # 禁用游玩状态播报不影响入库播报状态显示
-    scene_store.disable(identities.qq)
+    scene_store.set_enabled(identities.qq, "play", False)
     async with app.test_matcher([m.steam_cmd, m.steam_library_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
         view_independent = fake_group_message_event_v11(
-            message=Message("steam library"), group_id=1001, user_id=42
+            message=Message("steam library"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
         )
         ctx.receive_event(bot, view_independent)
         ctx.should_call_send(
@@ -1147,3 +1155,151 @@ async def test_game_command_and_passive_store_link_listener(
         for call in fake_renderer.render_store_game.await_args_list
     ] == ["367520", "1091500", "367520", "730", "730"]
     assert fake_renderer.render_store_game.await_args_list[0].args[0].total_owners == 1
+
+
+async def test_unbind_prunes_orphan_baseline_library_on_refreshes_and_bad_mention_safe(
+    app: App, monkeypatch: pytest.MonkeyPatch, scene_store, tmp_path: Path, identities
+) -> None:
+    import asyncio
+
+    from nonebot_plugin_uniref import RefContext
+
+    from nonebot_plugin_steam_info_next.bot import runtime
+    from nonebot_plugin_steam_info_next.bot.handlers import bind as bind_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+    from nonebot_plugin_steam_info_next.bot.handlers import query as query_mod
+    from nonebot_plugin_steam_info_next.infra.storage import OwnedGamesStore
+    from nonebot_plugin_steam_info_next.models import OwnedGame
+
+    owned_store = OwnedGamesStore(tmp_path / "owned_games.json")
+    steam_id = "76561197960278073"
+    scene_store.bind(identities.qq, identities.user, steam_id)
+    scene_store.bind(identities.qq2, identities.user, steam_id)
+    owned_store.merge_baseline(steam_id, ["367520"])
+    owned_store.save()
+
+    fake_client = AsyncMock()
+    fake_client.get_owned_games = AsyncMock(
+        return_value=[OwnedGame("367520", "HK"), OwnedGame("1245620", "Elden Ring")]
+    )
+    monkeypatch.setattr(bind_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(bind_mod, "get_owned_games_store", lambda: owned_store)
+    monkeypatch.setattr(bind_mod, "get_steam_client", lambda: fake_client)
+    monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(manage_mod, "get_owned_games_store", lambda: owned_store)
+    monkeypatch.setattr(manage_mod, "get_steam_client", lambda: fake_client)
+    monkeypatch.setattr(query_mod, "get_store", lambda: scene_store)
+
+    # 1. 仅从 1001 解绑时（1002 仍绑定），保留基线；从 1002 也解绑后，自动清理孤立基线
+    async with app.test_matcher([m.steam_cmd, m.steam_unbind_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        unbind_1 = fake_group_message_event_v11(
+            message=Message("steam unbind"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, unbind_1)
+        _expect_group_session(ctx, 1001, 42)
+        ctx.should_call_send(unbind_1, Message("已解绑 SteamID"), result=None)
+        ctx.should_finished(m.steam_unbind_cmd)
+
+    assert owned_store.has_baseline(steam_id)
+
+    async with app.test_matcher([m.steam_cmd, m.steam_unbind_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        unbind_2 = fake_group_message_event_v11(
+            message=Message("steam unbind"), group_id=1002, user_id=42
+        )
+        ctx.receive_event(bot, unbind_2)
+        _expect_group_session(ctx, 1002, 42)
+        ctx.should_call_send(unbind_2, Message("已解绑 SteamID"), result=None)
+        ctx.should_finished(m.steam_unbind_cmd)
+
+    assert not owned_store.has_baseline(steam_id)
+
+    # 2. steam library off -> on 时静默刷新合并当前群绑定账号的游戏库基线
+    scene_store.bind(identities.qq, identities.user, steam_id)
+    owned_store.merge_baseline(steam_id, ["367520"])
+    scene_store.set_enabled(identities.qq, "library", False)
+    async with app.test_matcher([m.steam_cmd, m.steam_library_on_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        lib_on = fake_group_message_event_v11(
+            message=Message("steam library on"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, lib_on)
+        _expect_group_session(ctx, 1001, 99)
+        ctx.should_call_send(lib_on, Message("已开启新游戏入库播报"), result=None)
+        ctx.should_finished(m.steam_library_on_cmd)
+
+    if runtime.background_tasks:
+        await asyncio.gather(*list(runtime.background_tasks))
+    assert owned_store.get_known_ids(steam_id) == {"367520", "1245620"}
+
+    # 3. close_resources 能干净取消未完成的后台基线刷新任务
+    blocked = asyncio.Event()
+
+    async def slow_owned(_sid: str):
+        await blocked.wait()
+        return []
+
+    fake_client.get_owned_games = AsyncMock(side_effect=slow_owned)
+    runtime.schedule_owned_games_refresh(
+        [steam_id], client=fake_client, owned_store=owned_store
+    )
+    assert len(runtime.background_tasks) == 1
+    await runtime.close_resources()
+    assert not runtime.background_tasks
+
+    # 4. build_user_ref 对非法 @ 提及（如 Telegram @username）抛出 ValueError 时优雅提示
+    from typing import get_args
+
+    ref_ctx_cls = get_args(RefContext)[0]
+
+    def bad_user_ref(_self: object, _raw: str):
+        raise ValueError("invalid platform user id")
+
+    monkeypatch.setattr(ref_ctx_cls, "build_user_ref", bad_user_ref)
+    async with app.test_matcher(
+        [m.steam_cmd, m.steam_info_cmd, m.steam_unbind_cmd]
+    ) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        bad_info = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam info "), MessageSegment.at(43)]
+            ),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, bad_info)
+        ctx.should_call_send(
+            bad_info,
+            Message("请 @ 具体群成员或输入 SteamID 或好友代码"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_info_cmd)
+
+        bad_unbind = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam unbind "), MessageSegment.at(43)]
+            ),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, bad_unbind)
+        ctx.should_call_send(
+            bad_unbind,
+            Message("请 @ 具体群成员或输入 SteamID 或好友代码"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_unbind_cmd)

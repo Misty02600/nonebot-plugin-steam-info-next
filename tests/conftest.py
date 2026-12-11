@@ -30,7 +30,6 @@ def pytest_configure(config: pytest.Config) -> None:
         "driver": "~fastapi+~httpx+~websockets",
         "discord_bots": [],
         "steam_api_key": ["offline-test-key"],
-        "steam_disable_broadcast_on_startup": True,
         "localstore_data_dir": root / "data",
         "localstore_cache_dir": root / "cache",
         "localstore_config_dir": root / "config",

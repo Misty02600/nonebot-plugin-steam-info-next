@@ -25,8 +25,8 @@ __plugin_meta__ = PluginMetadata(
         "steam wall [<@用户|SteamID|好友代码>] | "
         "steam game <游戏名|商店链接> | "
         "steam ignore [(add|del) <游戏名|AppID>] | "
-        "steam library [on|off] | "
-        "steam (enable|disable)"
+        "steam play [on|off] | "
+        "steam library [on|off]"
     ),
     type="application",
     homepage="https://github.com/Misty02600/nonebot-plugin-steam-info-next",

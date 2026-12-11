@@ -56,23 +56,24 @@ async def test_get_player_summaries_handles_403_429_and_reuses_client(
         calls.append(key)
         if key == "bad-key":
             return httpx.Response(403)
-        if len(calls) == 2:
-            return httpx.Response(429, headers={"Retry-After": "1"})
+        if key == "limited-key":
+            return httpx.Response(429, headers={"Retry-After": "60"})
         return httpx.Response(200, json={"response": {"players": [_raw_player()]}})
 
     _mock_http(monkeypatch, handler)
     client = SteamAPIClient(
-        api_keys=["bad-key", "good-key"],
+        api_keys=["bad-key", "limited-key", "good-key"],
         max_retries=1,
-        backoff_factor=0.01,
+        retry_delay=0.01,
     )
     try:
         with patch("asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
             players = await client.get_player_summaries(["76561198000000001"])
         assert len(players) == 1
         assert players[0].steam_id == "76561198000000001"
-        assert calls == ["bad-key", "good-key", "good-key"]
-        sleep_mock.assert_awaited_once_with(1.0)
+        assert calls == ["bad-key", "limited-key", "good-key"]
+        # 403 与 429 均立即切换下一个 Key，不触发退避休眠
+        sleep_mock.assert_not_awaited()
     finally:
         await client.aclose()
 
@@ -200,12 +201,13 @@ async def test_get_player_summaries_retries_and_rotates_key_on_failure(
     client = SteamAPIClient(
         api_keys=["k1", "k2"],
         max_retries=2,
-        backoff_factor=0.01,
+        retry_delay=0.01,
     )
     try:
-        with patch("asyncio.sleep", new_callable=AsyncMock):
+        with patch("asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
             players = await client.get_player_summaries(["76561198000000001"])
         assert calls == ["k1", "k1", "k1", "k2"]
+        assert [call.args[0] for call in sleep_mock.await_args_list] == [0.01, 0.02]
         assert [player.steam_id for player in players] == ["76561198000000001"]
     finally:
         await client.aclose()
@@ -1148,3 +1150,176 @@ def test_ttl_cache_distinguishes_falsy_values_expires_and_evicts(
     clock[0] = 140.0
     assert cache.get("fresh_key") is sc._MISSING
     assert "fresh_key" not in cache._entries
+
+
+async def test_owned_games_retry_sleep_does_not_starve_asset_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+
+    sleep_started = asyncio.Event()
+    release_sleep = asyncio.Event()
+    owned_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal owned_attempts
+        url = str(request.url)
+        if "GetOwnedGames" in url:
+            owned_attempts += 1
+            if owned_attempts <= 4:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"response": {"game_count": 0}})
+        if "/730/header.jpg" in url:
+            return httpx.Response(200, content=b"cs2-header")
+        return httpx.Response(404)
+
+    async def gated_sleep(_seconds: float) -> None:
+        sleep_started.set()
+        await release_sleep.wait()
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], max_retries=1)
+    try:
+        with patch("asyncio.sleep", side_effect=gated_sleep):
+            owned_tasks = [
+                asyncio.create_task(client.get_owned_games(str(i))) for i in range(4)
+            ]
+            await asyncio.wait_for(sleep_started.wait(), timeout=2.0)
+
+            # 4 个 owned 请求均处于 503 重试休眠期间，资源请求必须立刻完成而不被阻塞
+            header = await asyncio.wait_for(
+                client.fetch_game_header("730"), timeout=1.0
+            )
+            assert header == b"cs2-header"
+
+            release_sleep.set()
+            results = await asyncio.gather(*owned_tasks)
+            assert results == [[], [], [], []]
+    finally:
+        await client.aclose()
+
+
+async def test_disk_cache_hardening_invalid_payloads_query_urls_and_prune(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nonebot_plugin_steam_info_next.infra import steam_client as sc
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.models import PlayerSummary
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "profiles/" in url:
+            return httpx.Response(
+                200,
+                text=(
+                    "<title>Steam 社区 :: Misty</title>"
+                    "<style>background-image: url( 'https://cdn.example.com/bg.jpg?t=123&v=1' )</style>"
+                    '<link rel="image_src" href="https://cdn.example.com/av.jpg?t=456">'
+                ),
+            )
+        if "bg.jpg?t=123" in url:
+            return httpx.Response(200, content=b"bg-ok")
+        if "av.jpg?t=456" in url:
+            return httpx.Response(200, content=b"av-ok")
+        if "html-error" in url:
+            return httpx.Response(
+                200,
+                text="<!DOCTYPE html><html>blocked</html>",
+                headers={"Content-Type": "text/html"},
+            )
+        if "/730/header.jpg" in url:
+            return httpx.Response(200, content=b"valid-header")
+        if "fresh-avatar" in url:
+            return httpx.Response(200, content=b"real-avatar")
+        if "storesearch" in url:
+            # 仅有 bundle/sub，不应误当 AppID 返回
+            return httpx.Response(
+                200,
+                json={
+                    "total": 2,
+                    "items": [
+                        {"type": "bundle", "id": 111},
+                        {"type": "sub", "id": 222},
+                    ],
+                },
+            )
+        if "wikipedia.org" in url:
+            return httpx.Response(200, json={"query": {}})
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path, cache_ttl=60)
+    try:
+        # 1. 0 字节损坏缓存文件不被当成命中，会重新拉取有效内容
+        broken = tmp_path / "avatar_76561198000000001_abc.img"
+        broken.write_bytes(b"")
+        player = PlayerSummary(
+            steam_id="76561198000000001",
+            persona_name="Alice",
+            avatar_full="https://cdn.example.com/fresh-avatar.jpg",
+            avatar_hash="abc",
+            persona_state=1,
+        )
+        assert await client.fetch_avatar(player) == b"real-avatar"
+        assert broken.read_bytes() == b"real-avatar"
+
+        # 2. HTTP 200 HTML 错误页不写入缓存、退回默认图
+        html_player = PlayerSummary(
+            steam_id="76561198000000002",
+            persona_name="Bob",
+            avatar_full="https://cdn.example.com/html-error.jpg",
+            avatar_hash="def",
+            persona_state=1,
+        )
+        assert await client.fetch_avatar(html_player) == client._default_avatar
+        assert not (tmp_path / "avatar_76561198000000002_def.img").exists()
+
+        # 3. 含 ?t=... 查询参数的主页背景/头像在 Windows 上安全缓存
+        profile = await client.get_player_profile("76561198000000001")
+        assert profile.background == b"bg-ok"
+        assert profile.avatar == b"av-ok"
+
+        # 4. 写盘抛 OSError 时不丢弃已下载图片、不向上抛异常
+        def fail_write(_path: Path, _data: bytes) -> None:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(sc, "_atomic_write_bytes", fail_write)
+        assert await client.fetch_game_header("730") == b"valid-header"
+        assert (
+            await client.fetch_avatar(
+                PlayerSummary(
+                    steam_id="76561198000000003",
+                    persona_name="Carol",
+                    avatar_full="https://cdn.example.com/fresh-avatar.jpg",
+                    avatar_hash="ghi",
+                    persona_state=1,
+                )
+            )
+            == b"real-avatar"
+        )
+
+        # 5. storesearch 仅返回 bundle/sub 时不把它们当 AppID，走兜底最终返回 None
+        assert await client.search_store_game("BundleOnly") is None
+
+        # 6. prune_expired_cache 清理过期旧文件与陈旧 .tmp，保留未过期文件与长 TTL 游戏图
+        old_avatar = tmp_path / "avatar_old_111.img"
+        old_avatar.write_bytes(b"old")
+        stale_tmp = tmp_path / ".foo.tmp"
+        stale_tmp.write_bytes(b"partial")
+        mid_game = tmp_path / "game_header_730.jpg"
+        mid_game.write_bytes(b"hdr")
+        old_ts = time.time() - 5000
+        mid_ts = time.time() - 300
+        os.utime(old_avatar, (old_ts, old_ts))
+        os.utime(stale_tmp, (old_ts, old_ts))
+        os.utime(mid_game, (mid_ts, mid_ts))
+
+        await client.prune_expired_cache()
+        assert not old_avatar.exists()
+        assert not stale_tmp.exists()
+        assert mid_game.exists()
+        assert broken.exists()
+    finally:
+        await client.aclose()

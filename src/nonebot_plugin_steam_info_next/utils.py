@@ -22,7 +22,7 @@ def parse_steam_id(raw: str) -> str | None:
     if 1 <= value <= _MAX_ACCOUNT_ID:
         return str(value + STEAM_ID_OFFSET)
     if STEAM_ID_OFFSET < value <= STEAM_ID_OFFSET + _MAX_ACCOUNT_ID:
-        return cleaned
+        return str(value)
     return None
 
 
@@ -36,8 +36,8 @@ def extract_store_app_id(text: str) -> str | None:
     match = _STEAM_STORE_APP_RE.search(text)
     if match is None:
         return None
-    app_id = match.group(1)
-    return app_id if int(app_id) > 0 else None
+    value = int(match.group(1))
+    return str(value) if value > 0 else None
 
 
 def format_duration(seconds: float) -> str:

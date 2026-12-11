@@ -12,6 +12,7 @@ from hashlib import sha256
 from html import unescape
 from pathlib import Path
 from typing import Any, Generic, TypeVar
+from uuid import uuid4
 
 import anyio
 import httpx
@@ -78,7 +79,88 @@ _PERFECT_GAME_TTL = 600.0
 _ACHIEVEMENTS_BATCH_SIZE = 25
 _ACHIEVEMENTS_MAX_PER_GAME = "5000"
 _DEFAULT_TIMEOUT = httpx.Timeout(15.0)
+_API_MAX_RETRIES = 1
+_API_RETRY_DELAY = 1.0
+_API_BATCH_DELAY = 1.0
+_DEFAULT_CACHE_TTL = 86400
 _MAX_ASSET_CONCURRENCY = 4
+_DISK_CACHE_PRUNE_INTERVAL = 3600.0
+_GAME_CACHE_PREFIXES = ("game_bg_", "game_header_", "game_portrait_")
+_SAFE_CACHE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _url_digest(url: str) -> str:
+    return sha256(url.encode("utf-8")).hexdigest()[:16]
+
+
+def _safe_cache_token(raw: str) -> str:
+    """保留安全的 ASCII 文件名片段，否则改用短哈希避免 Windows 非法字符。"""
+    return raw if _SAFE_CACHE_TOKEN_RE.match(raw) else _url_digest(raw)
+
+
+def _is_valid_image_response(response: httpx.Response) -> bool:
+    """过滤空响应、HTML/XML/JSON 错误页等非图片载荷，防止长期毒化磁盘缓存。"""
+    data = response.content
+    if not data:
+        return False
+    content_type = (
+        response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    )
+    if content_type and not (
+        content_type.startswith("image/") or content_type == "application/octet-stream"
+    ):
+        return False
+    head = data.lstrip()[:16].lower()
+    if head.startswith((b"<!doctype", b"<html", b"<?xml")):
+        return False
+    if not content_type.startswith("image/") and head.startswith((b"{", b"[")):
+        return False
+    return True
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """通过同目录唯一临时文件原子替换落盘，避免并发读到截断文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _prune_disk_cache_sync(
+    cache_dir: Path, cache_ttl: int, game_cache_ttl: int, now: float
+) -> None:
+    """清扫缓存目录中已超过对应 TTL 的旧文件及陈旧临时文件。"""
+    if not cache_dir.is_dir():
+        return
+    try:
+        entries = list(cache_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            name = entry.name
+            age = now - entry.stat().st_mtime
+            if name.endswith(".tmp"):
+                if age >= 3600:
+                    entry.unlink(missing_ok=True)
+                continue
+            ttl = (
+                game_cache_ttl
+                if name.startswith(_GAME_CACHE_PREFIXES)
+                and not name.endswith(f"_{_NONE_CACHE_SUFFIX}")
+                else cache_ttl
+            )
+            if age >= ttl:
+                entry.unlink(missing_ok=True)
+        except OSError:
+            continue
+
 
 _K = TypeVar("_K")
 _V = TypeVar("_V")
@@ -155,16 +237,6 @@ def _extract_profile_description(html: str) -> str:
     text = re.sub(r"ː.*?ː", "", text)
     text = unescape(re.sub(r"<.*?>", "", text)).strip()
     return text or "No information given."
-
-
-def _parse_retry_after(response: httpx.Response) -> float:
-    retry_after = response.headers.get("Retry-After")
-    if retry_after is None:
-        return 60.0
-    try:
-        return max(float(retry_after), 1.0)
-    except (ValueError, TypeError):
-        return 60.0
 
 
 def _parse_cents(raw: object) -> int | None:
@@ -286,23 +358,24 @@ class SteamAPIClient:
 
     def __init__(
         self,
-        api_keys: list[str],
+        api_keys: Sequence[str] | str,
         *,
         cache_dir: Path | None = None,
         proxy: str | None = None,
-        max_retries: int = 3,
-        batch_delay: float = 1.5,
-        backoff_factor: float = 2.0,
-        cache_ttl: int = 86400,
+        max_retries: int = _API_MAX_RETRIES,
+        batch_delay: float = _API_BATCH_DELAY,
+        retry_delay: float = _API_RETRY_DELAY,
+        cache_ttl: int = _DEFAULT_CACHE_TTL,
         game_cache_ttl: int | None = None,
         itad_api_key: str | None = None,
     ) -> None:
-        self._api_keys = api_keys
+        raw_keys = [api_keys] if isinstance(api_keys, str) else list(api_keys)
+        self._api_keys = [cleaned for key in raw_keys if (cleaned := key.strip())]
         self._cache_dir = cache_dir
-        self._proxy = proxy
+        self._proxy = proxy.strip() or None if isinstance(proxy, str) else None
         self._max_retries = max_retries
         self._batch_delay = batch_delay
-        self._backoff_factor = backoff_factor
+        self._retry_delay = retry_delay
         self._cache_ttl = cache_ttl
         self._game_cache_ttl = (
             cache_ttl * _GAME_CACHE_TTL_MULTIPLIER
@@ -313,7 +386,10 @@ class SteamAPIClient:
             itad_api_key.strip() or None if isinstance(itad_api_key, str) else None
         )
         self._http: httpx.AsyncClient | None = None
+        # Web API 轮询与图片/商店素材并发池分开，避免批量轮询拥塞交互出图。
         self._asset_semaphore = asyncio.Semaphore(_MAX_ASSET_CONCURRENCY)
+        self._web_api_semaphore = asyncio.Semaphore(_MAX_ASSET_CONCURRENCY)
+        self._last_disk_prune = time.monotonic()
         self._store_app_cache: _TTLCache[str, StoreAppInfo | None] = _TTLCache(
             maxsize=512
         )
@@ -349,7 +425,7 @@ class SteamAPIClient:
     async def get_player_summaries(
         self, steam_ids: Sequence[str]
     ) -> list[PlayerSummary]:
-        """批量获取多个 Steam 玩家状态，支持自动分批、限流重试与 Key 轮换。"""
+        """批量获取多个 Steam 玩家状态，支持自动分批、瞬时故障重试与 Key 轮换。"""
         if not steam_ids:
             return []
 
@@ -383,7 +459,7 @@ class SteamAPIClient:
         return result
 
     async def lookup_player(self, steam_id: str) -> PlayerSummary | None:
-        """单查校验指定 Steam ID，不做长退避重试以避免阻塞交互命令。
+        """单查校验指定 Steam ID，不做重试以避免阻塞交互命令。
 
         Returns:
             查到的玩家摘要；Steam 确认无此账号时返回 ``None``。
@@ -418,16 +494,16 @@ class SteamAPIClient:
         Raises:
             SteamAPIUnavailable: 所有 API Key 均未拿到合法响应。
         """
-        async with self._asset_semaphore:
-            payload = await self._request_web_api_with_retry(
-                STEAM_OWNED_GAMES_URL,
-                {
-                    "steamid": steam_id,
-                    "include_appinfo": "1",
-                    "include_played_free_games": "1",
-                    "format": "json",
-                },
-            )
+        payload = await self._request_web_api_with_retry(
+            STEAM_OWNED_GAMES_URL,
+            {
+                "steamid": steam_id,
+                "include_appinfo": "1",
+                "include_played_free_games": "1",
+                "format": "json",
+            },
+            semaphore=self._web_api_semaphore,
+        )
         if not isinstance(payload, dict):
             raise SteamAPIUnavailable("Steam API 暂时不可用")
         body = payload.get("response")
@@ -504,10 +580,12 @@ class SteamAPIClient:
             for idx, app_id in enumerate(batch):
                 params[f"appids[{idx}]"] = app_id
 
-            async with self._asset_semaphore:
-                payload = await self._request_web_api_with_retry(
-                    STEAM_TOP_ACHIEVEMENTS_URL, params, max_retries=0
-                )
+            payload = await self._request_web_api_with_retry(
+                STEAM_TOP_ACHIEVEMENTS_URL,
+                params,
+                max_retries=0,
+                semaphore=self._web_api_semaphore,
+            )
             if not isinstance(payload, dict):
                 return set()
             body = payload.get("response")
@@ -554,6 +632,8 @@ class SteamAPIClient:
             return_exceptions=True,
         )
         for result in results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
             if isinstance(result, set):
                 perfect_ids.update(result)
             else:
@@ -666,11 +746,10 @@ class SteamAPIClient:
 
         normalized_query = cleaned.casefold()
         first_app_id: str | None = None
-        fallback_id: str | None = None
         items = payload.get("items")
         if isinstance(items, list):
             for item in items:
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or item.get("type") != "app":
                     continue
                 raw_id = item.get("id")
                 if isinstance(raw_id, bool) or raw_id is None:
@@ -678,21 +757,17 @@ class SteamAPIClient:
                 app_id = str(raw_id).strip()
                 if not (app_id.isascii() and app_id.isdecimal() and int(app_id) > 0):
                     continue
-                if item.get("type") == "app":
-                    raw_name = item.get("name")
-                    if (
-                        isinstance(raw_name, str)
-                        and " ".join(raw_name.split()).casefold() == normalized_query
-                    ):
-                        return app_id
-                    if first_app_id is None:
-                        first_app_id = app_id
-                elif fallback_id is None:
-                    fallback_id = app_id
+                raw_name = item.get("name")
+                if (
+                    isinstance(raw_name, str)
+                    and " ".join(raw_name.split()).casefold() == normalized_query
+                ):
+                    return app_id
+                if first_app_id is None:
+                    first_app_id = app_id
 
-        matched = first_app_id or fallback_id
-        if matched is not None:
-            return matched
+        if first_app_id is not None:
+            return first_app_id
         return await self._search_wikidata_steam_app_id(cleaned)
 
     async def _search_wikidata_steam_app_id(self, cleaned: str) -> str | None:
@@ -1256,7 +1331,7 @@ class SteamAPIClient:
             player.avatar_full,
             self._default_avatar,
             cache_file=self._cache_path(
-                f"avatar_{player.steam_id}_{player.avatar_hash}.img"
+                f"avatar_{player.steam_id}_{_safe_cache_token(player.avatar_hash)}.img"
             ),
         )
 
@@ -1303,8 +1378,7 @@ class SteamAPIClient:
         frame_url = payload.get("avatar_frame") if isinstance(payload, dict) else None
         if not isinstance(frame_url, str) or not frame_url:
             if none_marker is not None:
-                await anyio.Path(none_marker.parent).mkdir(parents=True, exist_ok=True)
-                await anyio.Path(none_marker).write_bytes(b"")
+                await self._write_cache_bytes(none_marker, b"")
             return None
 
         return await self._fetch_optional(frame_url, cache_file=cache_file)
@@ -1392,19 +1466,15 @@ class SteamAPIClient:
                 all_not_found = False
                 continue
 
-            if response.status_code == 200 and response.content:
+            if response.status_code == 200 and _is_valid_image_response(response):
                 if cache_file is not None:
-                    await anyio.Path(cache_file.parent).mkdir(
-                        parents=True, exist_ok=True
-                    )
-                    await anyio.Path(cache_file).write_bytes(response.content)
+                    await self._write_cache_bytes(cache_file, response.content)
                 return response.content
             if response.status_code != 404:
                 all_not_found = False
 
         if all_not_found and none_marker is not None:
-            await anyio.Path(none_marker.parent).mkdir(parents=True, exist_ok=True)
-            await anyio.Path(none_marker).write_bytes(b"")
+            await self._write_cache_bytes(none_marker, b"")
         return None
 
     async def get_player_profile(self, steam_id: str) -> PlayerProfile:
@@ -1445,21 +1515,23 @@ class SteamAPIClient:
         bg_match = re.search(r"background-image: url\( \'(.*?)\' \)", html)
         if bg_match:
             bg_url = bg_match.group(1)
-            bg_key = bg_url.rsplit("/", 1)[-1].split("_", 1)[0]
             background = await self._fetch_optional(
                 bg_url,
-                cache_file=self._cache_path(f"background_{steam_id}_{bg_key}.jpg"),
+                cache_file=self._cache_path(
+                    f"background_{steam_id}_{_url_digest(bg_url)}.jpg"
+                ),
             )
 
         avatar = self._default_avatar
         av_match = re.search(r'<link rel="image_src" href="(.*?)"', html)
         if av_match:
             av_url = av_match.group(1)
-            av_key = av_url.rsplit("/", 1)[-1].split("_", 1)[0]
             avatar = await self._fetch_cached(
                 av_url,
                 self._default_avatar,
-                cache_file=self._cache_path(f"profile_avatar_{steam_id}_{av_key}.jpg"),
+                cache_file=self._cache_path(
+                    f"profile_avatar_{steam_id}_{_url_digest(av_url)}.jpg"
+                ),
             )
 
         play_time_match = re.search(
@@ -1570,12 +1642,7 @@ class SteamAPIClient:
     async def _fetch_achievement(self, name: str, url: str) -> AchievementItem:
         if not url:
             return AchievementItem(name=name, image=self._default_achievement)
-        parts = url.split("/")
-        cache_file = (
-            self._cache_path(f"achievement_{parts[-2]}_{parts[-1]}")
-            if len(parts) >= 2
-            else None
-        )
+        cache_file = self._cache_path(f"achievement_{_url_digest(url)}.img")
         image = await self._fetch_cached(
             url, self._default_achievement, cache_file=cache_file
         )
@@ -1587,21 +1654,29 @@ class SteamAPIClient:
         params: dict[str, str],
         *,
         max_retries: int | None = None,
+        semaphore: asyncio.Semaphore | None = None,
     ) -> dict[str, Any] | None:
-        """带限流退避与 Key 轮换的 Steam Web API JSON 请求。"""
+        """带瞬时故障重试与 Key 轮换的 Steam Web API JSON 请求。"""
         http = self._get_http()
         retries = self._max_retries if max_retries is None else max_retries
 
         for api_key in self._api_keys:
             for attempt in range(retries + 1):
+                # 仅在单次 HTTP 请求期间持有信号量，失败重试休眠前立即释放。
                 try:
-                    response = await http.get(
-                        url,
-                        params={"key": api_key, **params},
-                    )
+                    if semaphore is not None:
+                        async with semaphore:
+                            response = await http.get(
+                                url,
+                                params={"key": api_key, **params},
+                            )
+                    else:
+                        response = await http.get(
+                            url,
+                            params={"key": api_key, **params},
+                        )
                 except httpx.RequestError as exc:
                     reason = f"网络异常（{type(exc).__name__}）"
-                    wait_time = self._backoff_factor ** (attempt + 1)
                 else:
                     if response.status_code == 200:
                         try:
@@ -1613,11 +1688,10 @@ class SteamAPIClient:
                             break
                         return data if isinstance(data, dict) else None
                     if response.status_code == 429:
-                        reason = "限流（429）"
-                        wait_time = _parse_retry_after(response)
-                    elif response.status_code >= 500:
+                        logger.warning("Steam API 限流（429），切换下一个 Key")
+                        break
+                    if response.status_code >= 500:
                         reason = f"服务端错误（{response.status_code}）"
-                        wait_time = self._backoff_factor ** (attempt + 1)
                     else:
                         detail = (
                             "Key 鉴权失败（403）"
@@ -1632,6 +1706,7 @@ class SteamAPIClient:
                         f"Steam API {reason}达到最大重试次数，切换下一个 Key"
                     )
                     break
+                wait_time = self._retry_delay * (attempt + 1)
                 logger.warning(
                     f"Steam API {reason}，等待 {wait_time:.1f} 秒后重试（{attempt + 1}/{retries}）"
                 )
@@ -1662,10 +1737,44 @@ class SteamAPIClient:
         if not await self._is_cache_fresh(apath, ttl=ttl):
             return None
         try:
-            return await apath.read_bytes()
+            data = await apath.read_bytes()
         except OSError as exc:
             logger.warning(f"读取缓存文件 {cache_file} 失败: {exc!r}")
             return None
+        if not data:
+            try:
+                await apath.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+        return data
+
+    async def prune_expired_cache(self) -> None:
+        """清扫缓存目录中已过期的磁盘缓存文件与残余临时文件。"""
+        if self._cache_dir is None or self._cache_ttl <= 0:
+            return
+        self._last_disk_prune = time.monotonic()
+        await anyio.to_thread.run_sync(
+            _prune_disk_cache_sync,
+            self._cache_dir,
+            self._cache_ttl,
+            self._game_cache_ttl,
+            time.time(),
+        )
+
+    async def _write_cache_bytes(self, cache_file: Path, data: bytes) -> None:
+        """原子落盘缓存文件；写入失败仅记日志，不丢弃已拉取结果或中断调用链。"""
+        try:
+            await anyio.to_thread.run_sync(_atomic_write_bytes, cache_file, data)
+        except OSError as exc:
+            logger.debug(f"写入缓存文件 {cache_file} 失败: {exc!r}")
+            return
+        if (
+            self._cache_dir is not None
+            and self._cache_ttl > 0
+            and time.monotonic() - self._last_disk_prune >= _DISK_CACHE_PRUNE_INTERVAL
+        ):
+            await self.prune_expired_cache()
 
     async def _fetch_optional(
         self, url: str, *, cache_file: Path | None = None
@@ -1689,13 +1798,11 @@ class SteamAPIClient:
         try:
             async with self._asset_semaphore:
                 response = await self._get_http().get(url)
-            if response.status_code == 200 and response.content:
-                if cache_file is not None:
-                    await anyio.Path(cache_file.parent).mkdir(
-                        parents=True, exist_ok=True
-                    )
-                    await anyio.Path(cache_file).write_bytes(response.content)
-                return response.content
         except Exception as exc:
             logger.debug(f"拉取远程图片失败 {url}: {exc!r}")
+            return default
+        if response.status_code == 200 and _is_valid_image_response(response):
+            if cache_file is not None:
+                await self._write_cache_bytes(cache_file, response.content)
+            return response.content
         return default

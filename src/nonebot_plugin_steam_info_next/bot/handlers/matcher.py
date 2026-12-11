@@ -19,18 +19,15 @@ def _single_subcommand(state: T_State) -> bool:
     return command_result is not None and len(command_result.result.subcommands) <= 1
 
 
-async def _is_ignore_view(
-    _event: Event, _bot: Bot, _state: T_State, result: Arparma
-) -> bool:
-    """仅在未命中 ignore 下的嵌套子命令时放行查看。"""
-    return not result.find("ignore.add") and not result.find("ignore.del")
+def _is_parent_view(*children: str):
+    """仅在未命中指定嵌套子命令时放行父级查看。"""
 
+    async def _check(
+        _event: Event, _bot: Bot, _state: T_State, result: Arparma
+    ) -> bool:
+        return not any(result.find(name) for name in children)
 
-async def _is_library_view(
-    _event: Event, _bot: Bot, _state: T_State, result: Arparma
-) -> bool:
-    """仅在未命中 library 下的嵌套子命令时放行查看。"""
-    return not result.find("library.on") and not result.find("library.off")
+    return _check
 
 
 async def _is_game_subcommand(
@@ -88,16 +85,20 @@ steam_cmd = on_alconna(
                 Args["game#游戏名或 AppID", AllParam],
                 help_text="移除忽略播报的游戏（仅管理员）",
             ),
-            help_text="查看或管理忽略播报的游戏列表",
+            help_text="查看或管理忽略播报的游戏列表（仅管理员）",
+        ),
+        Subcommand(
+            "play",
+            Subcommand("on", help_text="开启游玩状态播报（仅管理员）"),
+            Subcommand("off", help_text="关闭游玩状态播报（仅管理员）"),
+            help_text="查看或管理游玩状态播报开关（仅管理员）",
         ),
         Subcommand(
             "library",
             Subcommand("on", help_text="开启新游戏入库播报（仅管理员）"),
             Subcommand("off", help_text="关闭新游戏入库播报（仅管理员）"),
-            help_text="查看或管理新游戏入库播报开关",
+            help_text="查看或管理新游戏入库播报开关（仅管理员）",
         ),
-        Subcommand("enable", help_text="启用当前群或频道的 Steam 播报（仅管理员）"),
-        Subcommand("disable", help_text="禁用当前群或频道的 Steam 播报（仅管理员）"),
         meta=CommandMeta(
             description="跨平台 Steam 好友状态播报与资料卡片",
             usage="steam <子命令>",
@@ -120,16 +121,21 @@ steam_check_cmd = steam_cmd.dispatch("check", block=True)
 steam_info_cmd = steam_cmd.dispatch("info", block=True)
 steam_wall_cmd = steam_cmd.dispatch("wall", block=True)
 steam_game_cmd = steam_cmd.dispatch("game", additional=_is_game_subcommand, block=True)
-steam_ignore_cmd = steam_cmd.dispatch("ignore", additional=_is_ignore_view, block=True)
+steam_ignore_cmd = steam_cmd.dispatch(
+    "ignore", additional=_is_parent_view("ignore.add", "ignore.del"), block=True
+)
 steam_ignore_add_cmd = steam_cmd.dispatch("ignore.add", block=True)
 steam_ignore_del_cmd = steam_cmd.dispatch("ignore.del", block=True)
+steam_play_cmd = steam_cmd.dispatch(
+    "play", additional=_is_parent_view("play.on", "play.off"), block=True
+)
+steam_play_on_cmd = steam_cmd.dispatch("play.on", block=True)
+steam_play_off_cmd = steam_cmd.dispatch("play.off", block=True)
 steam_library_cmd = steam_cmd.dispatch(
-    "library", additional=_is_library_view, block=True
+    "library", additional=_is_parent_view("library.on", "library.off"), block=True
 )
 steam_library_on_cmd = steam_cmd.dispatch("library.on", block=True)
 steam_library_off_cmd = steam_cmd.dispatch("library.off", block=True)
-steam_enable_cmd = steam_cmd.dispatch("enable", block=True)
-steam_disable_cmd = steam_cmd.dispatch("disable", block=True)
 
 
 def _has_store_link(event: Event) -> bool:
