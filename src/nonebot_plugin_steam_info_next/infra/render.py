@@ -10,7 +10,12 @@ from typing import Any
 from nonebot.log import logger
 from takumi_py import FontResource, ImageResource, Renderer, TemplateRenderer
 
-from ..models import FriendStatusItem, PlayChangeItem, PlayerProfile
+from ..models import (
+    FriendStatusItem,
+    OwnedGamesCardItem,
+    PlayChangeItem,
+    PlayerProfile,
+)
 
 ASSETS_DIR = Path(__file__).parent / "assets"
 ICONS_DIR = ASSETS_DIR / "icons"
@@ -18,6 +23,7 @@ STYLESHEET_TEXT = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
 
 FRIENDS_CARD_WIDTH = 400
 PLAY_CHANGE_CARD_WIDTH = 440
+OWNED_GAMES_CARD_WIDTH = 440
 PROFILE_CARD_WIDTH = 840
 IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
@@ -27,6 +33,7 @@ _STATIC_ICON_NAMES = (
     "busy.png",
     "zzz_online.png",
     "zzz_gaming.png",
+    "default_header_image.jpg",
 )
 
 
@@ -259,6 +266,62 @@ class SteamCardRenderer:
             "play_changes.html",
             {"items": serialized},
             width=PLAY_CHANGE_CARD_WIDTH,
+            dynamic_images=dynamic_images,
+        )
+
+    async def render_owned_games(self, items: Sequence[OwnedGamesCardItem]) -> bytes:
+        """渲染一位或多位玩家的新游戏入库清单卡片并返回 PNG 字节。"""
+        dynamic_images: list[ImageResource] = []
+        serialized: list[dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            avatar_src = f"img://owned-avatar-{idx}"
+            dynamic_images.append(
+                ImageResource(src=avatar_src, data=item.avatar, cache="none")
+            )
+            avatar_frame_src: str | None = None
+            if item.avatar_frame is not None:
+                avatar_frame_src = f"img://owned-frame-{idx}"
+                dynamic_images.append(
+                    ImageResource(
+                        src=avatar_frame_src, data=item.avatar_frame, cache="none"
+                    )
+                )
+
+            games: list[dict[str, Any]] = []
+            for g_idx, game in enumerate(item.games):
+                if game.header is not None:
+                    header_src = f"img://owned-header-{idx}-{g_idx}"
+                    dynamic_images.append(
+                        ImageResource(src=header_src, data=game.header, cache="none")
+                    )
+                else:
+                    header_src = "asset://default_header_image.jpg"
+                games.append(
+                    {
+                        "header_src": header_src,
+                        "name": game.name,
+                        "is_free": game.is_free,
+                        "has_discount": game.discount_percent > 0,
+                        "discount_percent": game.discount_percent,
+                        "initial_price": game.initial_price,
+                        "final_price": game.final_price,
+                    }
+                )
+
+            serialized.append(
+                {
+                    "avatar_src": avatar_src,
+                    "avatar_frame_src": avatar_frame_src,
+                    "display_name": item.friend_name,
+                    "games": games,
+                }
+            )
+
+        return await asyncio.to_thread(
+            self._render_sync,
+            "owned_games.html",
+            {"items": serialized},
+            width=OWNED_GAMES_CARD_WIDTH,
             dynamic_images=dynamic_images,
         )
 

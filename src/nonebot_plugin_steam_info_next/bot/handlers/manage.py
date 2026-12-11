@@ -13,6 +13,9 @@ from .matcher import (
     steam_ignore_add_cmd,
     steam_ignore_cmd,
     steam_ignore_del_cmd,
+    steam_library_cmd,
+    steam_library_off_cmd,
+    steam_library_on_cmd,
 )
 
 
@@ -31,6 +34,25 @@ async def enable_handle(refs: RefContext) -> None:
 async def disable_handle(refs: RefContext) -> None:
     get_store().disable(refs.scene_ref)
     await UniMessage("已禁用 Steam 播报").finish()
+
+
+@steam_library_cmd.handle(parameterless=[SceneGuard])
+async def library_status_handle(refs: RefContext) -> None:
+    if get_store().is_owned_games_enabled(refs.scene_ref):
+        await UniMessage("当前新游戏入库播报已开启").finish()
+    await UniMessage("当前新游戏入库播报已关闭").finish()
+
+
+@steam_library_on_cmd.handle(parameterless=[SceneGuard, AdminGuard])
+async def library_on_handle(refs: RefContext) -> None:
+    get_store().enable_owned_games(refs.scene_ref)
+    await UniMessage("已开启新游戏入库播报").finish()
+
+
+@steam_library_off_cmd.handle(parameterless=[SceneGuard, AdminGuard])
+async def library_off_handle(refs: RefContext) -> None:
+    get_store().disable_owned_games(refs.scene_ref)
+    await UniMessage("已关闭新游戏入库播报").finish()
 
 
 @steam_ignore_cmd.handle(parameterless=[SceneGuard])

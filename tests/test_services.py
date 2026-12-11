@@ -397,3 +397,86 @@ async def test_build_play_change_items_covers_three_states_dedups_backgrounds_an
         "1245620",
         "2379780",
     ]
+
+
+async def test_owned_games_diff_format_and_card_builder() -> None:
+    from nonebot_plugin_steam_info_next.models import OwnedGame, StoreAppInfo
+    from nonebot_plugin_steam_info_next.services import (
+        build_owned_games_card_items,
+        diff_new_owned_games,
+        format_owned_games_broadcast,
+    )
+
+    current = [
+        OwnedGame("2379780", "Balatro"),
+        OwnedGame("1245620", "ELDEN RING"),
+        OwnedGame("1245620", "ELDEN RING"),
+        OwnedGame("367520", "Hollow Knight"),
+    ]
+    diff = diff_new_owned_games({"367520"}, current)
+    assert [g.app_id for g in diff] == ["1245620", "2379780"]
+
+    store_info = {
+        "1245620": StoreAppInfo(
+            app_id="1245620",
+            app_type="game",
+            name="艾尔登法环",
+            discount_percent=40,
+            initial_price="¥ 298.00",
+            final_price="¥ 178.80",
+        ),
+        "2379780": StoreAppInfo(
+            app_id="2379780",
+            app_type="game",
+            name="小丑牌",
+            final_price="¥ 54.00",
+        ),
+    }
+
+    # 文案：单款用“现在拥有了《...》”，多款全量展示不截断
+    assert (
+        format_owned_games_broadcast([("Alice", [diff[0]])], store_info)
+        == "Alice 现在拥有了《艾尔登法环》"
+    )
+    many = [OwnedGame(str(i), f"Game {i}") for i in range(1, 8)]
+    text_multi = format_owned_games_broadcast([("Bob", many)], {})
+    assert text_multi == (
+        "Bob 新拥有了 7 款游戏：\n"
+        "- Game 1\n"
+        "- Game 2\n"
+        "- Game 3\n"
+        "- Game 4\n"
+        "- Game 5\n"
+        "- Game 6\n"
+        "- Game 7"
+    )
+
+    # 卡片组装：header.jpg 去重拉取，全量展示不截断
+    fake_client = SimpleNamespace(
+        fetch_avatar=AsyncMock(return_value=b"avatar"),
+        fetch_avatar_frame=AsyncMock(return_value=b"frame"),
+        fetch_game_header=AsyncMock(return_value=b"hdr"),
+    )
+    items = await build_owned_games_card_items(
+        [
+            (_summary("1", "Alice"), [OwnedGame("1245620", "ELDEN RING")]),
+            (_summary("2", "Bob"), [OwnedGame("1245620", "ELDEN RING"), *many]),
+        ],
+        fake_client,  # type: ignore[arg-type]
+        store_info,
+    )
+    assert len(items) == 2
+    assert len(items[0].games) == 1
+    assert items[0].games[0].name == "艾尔登法环"
+    assert items[0].games[0].discount_percent == 40
+    assert len(items[1].games) == 8
+    assert [call.args[0] for call in fake_client.fetch_game_header.await_args_list] == [
+        "1245620",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+    ]

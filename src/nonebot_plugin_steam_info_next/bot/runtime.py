@@ -11,7 +11,7 @@ import nonebot_plugin_localstore as store
 from ..config import Config
 from ..infra.render import SteamCardRenderer
 from ..infra.steam_client import SteamAPIClient
-from ..infra.storage import SceneStore
+from ..infra.storage import OwnedGamesStore, SceneStore
 from ..services import SteamInfoState
 from .availability import SceneAvailability
 
@@ -25,6 +25,12 @@ def get_config() -> Config:
 def get_store() -> SceneStore:
     data_dir = store.get_plugin_data_dir()
     return SceneStore(data_dir / "groups.json")
+
+
+@cache
+def get_owned_games_store() -> OwnedGamesStore:
+    data_dir = store.get_plugin_data_dir()
+    return OwnedGamesStore(data_dir / "owned_games.json")
 
 
 @cache

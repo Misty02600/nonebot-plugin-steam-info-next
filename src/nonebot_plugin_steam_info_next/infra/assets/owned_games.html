@@ -1,0 +1,59 @@
+<div class="owned-games-stack">
+  {% for item in items %}
+  <div class="owned-card{% if loop.last %} owned-card-last{% endif %}">
+    <div class="owned-header">
+      <div class="owned-avatar-slot">
+        <div class="owned-avatar-frame{% if item.avatar_frame_src %} owned-avatar-frame-decorated{% endif %}">
+          <img class="owned-avatar" src="{{ item.avatar_src }}" alt="" />
+        </div>
+        {% if item.avatar_frame_src %}
+        <img class="owned-steam-frame" src="{{ item.avatar_frame_src }}" alt="" />
+        {% endif %}
+      </div>
+      <div class="owned-head-meta">
+        <div class="owned-player-name">{{ item.display_name }}</div>
+        {% if item.games | length == 1 %}
+        <div class="owned-subtitle">
+          <span class="owned-subtitle-muted">现在拥有了</span>
+          <span class="owned-subtitle-title">《{{ item.games[0].name }}》</span>
+        </div>
+        {% else %}
+        <div class="owned-subtitle">
+          <span class="owned-subtitle-muted">新拥有了 {{ item.games | length }} 款游戏</span>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="owned-games">
+      {% for game in item.games %}
+      <div class="owned-game-row">
+        <img class="owned-capsule" src="{{ game.header_src }}" alt="" />
+        <div class="owned-game-info">
+          <div class="owned-game-name">{{ game.name }}</div>
+          {% if game.has_discount %}
+          <div class="owned-price-row">
+            <div class="owned-discount">-{{ game.discount_percent }}%</div>
+            {% if game.initial_price %}
+            <div class="owned-price-old">{{ game.initial_price }}</div>
+            {% endif %}
+            {% if game.final_price %}
+            <div class="owned-price-final">{{ game.final_price }}</div>
+            {% endif %}
+          </div>
+          {% elif game.final_price %}
+          <div class="owned-price-row">
+            <div class="owned-price-normal">{{ game.final_price }}</div>
+          </div>
+          {% elif game.is_free %}
+          <div class="owned-price-row">
+            <div class="owned-price-free">免费</div>
+          </div>
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+</div>

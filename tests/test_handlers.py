@@ -38,6 +38,9 @@ def _all_matchers():
         m.steam_ignore_cmd,
         m.steam_ignore_add_cmd,
         m.steam_ignore_del_cmd,
+        m.steam_library_cmd,
+        m.steam_library_on_cmd,
+        m.steam_library_off_cmd,
         m.steam_enable_cmd,
         m.steam_disable_cmd,
     ]
@@ -379,7 +382,7 @@ async def test_enable_and_disable_commands_enforce_admin_permission(
         ctx.should_call_send(admin_enable, Message("已启用 Steam 播报"), result=None)
         ctx.should_finished(m.steam_enable_cmd)
 
-    assert scene_store.is_disabled(identities.qq) is False
+    assert scene_store.is_enabled(identities.qq) is True
 
 
 async def test_list_check_and_info_commands(
@@ -728,3 +731,89 @@ async def test_ignore_games_command_view_add_del_and_permissions(
         ctx.receive_event(bot, view_empty)
         ctx.should_call_send(view_empty, Message("当前没有忽略的游戏"), result=None)
         ctx.should_finished(m.steam_ignore_cmd)
+
+
+async def test_library_command_view_on_off_and_permissions(
+    app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
+) -> None:
+    from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+
+    monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
+
+    async with app.test_matcher(_all_matchers()) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        # 默认开启，普通成员可查看状态
+        member_view = fake_group_message_event_v11(
+            message=Message("steam library"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, member_view)
+        _expect_group_session(ctx, 1001, 42)
+        ctx.should_call_send(
+            member_view, Message("当前新游戏入库播报已开启"), result=None
+        )
+        ctx.should_finished(m.steam_library_cmd)
+
+        # 普通成员不能关闭
+        member_off = fake_group_message_event_v11(
+            message=Message("steam library off"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, member_off)
+        ctx.should_call_send(member_off, Message("仅管理员可以使用该命令"), result=None)
+        ctx.should_finished(m.steam_library_off_cmd)
+
+        # 管理员关闭后查看状态，再重新开启
+        admin_off = fake_group_message_event_v11(
+            message=Message("steam library off"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_off)
+        _expect_group_session(ctx, 1001, 99)
+        ctx.should_call_send(admin_off, Message("已关闭新游戏入库播报"), result=None)
+        ctx.should_finished(m.steam_library_off_cmd)
+
+        view_off = fake_group_message_event_v11(
+            message=Message("steam library"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, view_off)
+        ctx.should_call_send(view_off, Message("当前新游戏入库播报已关闭"), result=None)
+        ctx.should_finished(m.steam_library_cmd)
+
+        admin_on = fake_group_message_event_v11(
+            message=Message("steam library on"),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_on)
+        ctx.should_call_send(admin_on, Message("已开启新游戏入库播报"), result=None)
+        ctx.should_finished(m.steam_library_on_cmd)
+
+    assert scene_store.is_owned_games_enabled(identities.qq)
+
+    # 禁用游玩状态播报不影响入库播报状态显示
+    scene_store.disable(identities.qq)
+    async with app.test_matcher([m.steam_cmd, m.steam_library_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        view_independent = fake_group_message_event_v11(
+            message=Message("steam library"), group_id=1001, user_id=42
+        )
+        ctx.receive_event(bot, view_independent)
+        ctx.should_call_send(
+            view_independent, Message("当前新游戏入库播报已开启"), result=None
+        )
+        ctx.should_finished(m.steam_library_cmd)

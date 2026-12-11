@@ -10,9 +10,13 @@ from typing import TYPE_CHECKING
 
 from .models import (
     FriendStatusItem,
+    OwnedGame,
+    OwnedGameEntry,
+    OwnedGamesCardItem,
     PlayChange,
     PlayChangeItem,
     PlayerSummary,
+    StoreAppInfo,
     TrackedPlayer,
 )
 from .utils import format_duration, resolve_player_status
@@ -311,6 +315,103 @@ async def build_play_change_items(
                 game_background=background_by_id.get(game_id)
                 if game_id is not None
                 else None,
+            )
+        )
+    return items
+
+
+def diff_new_owned_games(
+    known_ids: set[str], current_games: Sequence[OwnedGame]
+) -> list[OwnedGame]:
+    """返回不在基线集合中的新入库游戏，按 AppID 去重并稳定排序。"""
+    seen: set[str] = set()
+    added: list[OwnedGame] = []
+    for game in current_games:
+        if game.app_id in known_ids or game.app_id in seen:
+            continue
+        seen.add(game.app_id)
+        added.append(game)
+    added.sort(
+        key=lambda g: (0, int(g.app_id)) if g.app_id.isdecimal() else (1, g.app_id)
+    )
+    return added
+
+
+def resolve_owned_game_name(
+    game: OwnedGame, store_info_by_id: dict[str, StoreAppInfo | None] | None = None
+) -> str:
+    """优先使用商店官方中文名，否则回退 GetOwnedGames 返回的名称。"""
+    info = store_info_by_id.get(game.app_id) if store_info_by_id else None
+    return info.name if info is not None and info.name else game.name
+
+
+def format_owned_games_broadcast(
+    additions: Sequence[tuple[str, Sequence[OwnedGame]]],
+    store_info_by_id: dict[str, StoreAppInfo | None] | None = None,
+) -> str:
+    """将单人或多人新游戏入库条目格式化为贴近 Steam 动态的中文播报文本。"""
+    blocks: list[str] = []
+    for player_name, games in additions:
+        if not games:
+            continue
+        if len(games) == 1:
+            name = resolve_owned_game_name(games[0], store_info_by_id)
+            blocks.append(f"{player_name} 现在拥有了《{name}》")
+            continue
+
+        lines = [f"{player_name} 新拥有了 {len(games)} 款游戏："]
+        for game in games:
+            lines.append(f"- {resolve_owned_game_name(game, store_info_by_id)}")
+        blocks.append("\n".join(lines))
+    return "\n".join(blocks)
+
+
+async def build_owned_games_card_items(
+    additions: Sequence[tuple[PlayerSummary, Sequence[OwnedGame]]],
+    client: SteamAPIClient,
+    store_info_by_id: dict[str, StoreAppInfo | None],
+) -> list[OwnedGamesCardItem]:
+    """并发拉取玩家头像、头像框与去重后的游戏 header.jpg，组装新游戏入库卡片数据。"""
+    non_empty = [(player, games) for player, games in additions if games]
+    if not non_empty:
+        return []
+
+    app_ids = list(
+        dict.fromkeys(game.app_id for _, games in non_empty for game in games)
+    )
+    avatars, avatar_frames, headers = await asyncio.gather(
+        asyncio.gather(*(client.fetch_avatar(player) for player, _ in non_empty)),
+        asyncio.gather(
+            *(client.fetch_avatar_frame(player.steam_id) for player, _ in non_empty)
+        ),
+        asyncio.gather(*(client.fetch_game_header(app_id) for app_id in app_ids)),
+    )
+    header_by_id = dict(zip(app_ids, headers, strict=True))
+
+    items: list[OwnedGamesCardItem] = []
+    for (player, games), avatar, avatar_frame in zip(
+        non_empty, avatars, avatar_frames, strict=True
+    ):
+        entries: list[OwnedGameEntry] = []
+        for game in games:
+            info = store_info_by_id.get(game.app_id)
+            entries.append(
+                OwnedGameEntry(
+                    app_id=game.app_id,
+                    name=resolve_owned_game_name(game, store_info_by_id),
+                    header=header_by_id.get(game.app_id),
+                    is_free=info.is_free if info is not None else False,
+                    discount_percent=info.discount_percent if info is not None else 0,
+                    initial_price=info.initial_price if info is not None else None,
+                    final_price=info.final_price if info is not None else None,
+                )
+            )
+        items.append(
+            OwnedGamesCardItem(
+                avatar=avatar,
+                avatar_frame=avatar_frame,
+                friend_name=player.persona_name,
+                games=entries,
             )
         )
     return items

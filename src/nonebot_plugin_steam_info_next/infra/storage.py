@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
 
 import msgspec
+from nonebot.log import logger
 from nonebot_plugin_uniref import SceneKind, SceneRef, UserRef, decode_ref, encode_ref
 
-from ..models import BindRecord, SceneConfig, SceneDataStore
+from ..models import (
+    BindRecord,
+    OwnedGamesDataStore,
+    SceneConfig,
+    SceneDataStore,
+)
 
 BindResult = Literal["bound", "updated", "claimed", "occupied"]
 WatchResult = Literal["added", "exists", "occupied"]
@@ -180,9 +187,21 @@ class SceneStore:
         return sorted({r.steam_id for r in config.binds}) if config else []
 
     def get_enabled_scenes(self) -> list[SceneRef]:
+        """返回启用游玩状态播报的场景引用列表。"""
         result: list[SceneRef] = []
         for key, config in self.data.scenes.items():
-            if config.disabled:
+            if not config.enabled:
+                continue
+            ref = decode_ref(key)
+            if isinstance(ref, SceneRef):
+                result.append(ref)
+        return result
+
+    def get_owned_games_enabled_scenes(self) -> list[SceneRef]:
+        """返回开启新游戏入库播报的场景引用列表（独立于游玩状态播报开关）。"""
+        result: list[SceneRef] = []
+        for key, config in self.data.scenes.items():
+            if not config.owned_games_enabled:
                 continue
             ref = decode_ref(key)
             if isinstance(ref, SceneRef):
@@ -190,18 +209,32 @@ class SceneStore:
         return result
 
     def disable(self, scene: SceneRef) -> None:
-        self._get_or_create(scene).disabled = True
+        self._get_or_create(scene).enabled = False
         self.save()
 
     def enable(self, scene: SceneRef) -> None:
         config = self.data.scenes.get(encode_ref(scene))
-        if config:
-            config.disabled = False
+        if config and not config.enabled:
+            config.enabled = True
             self.save()
 
-    def is_disabled(self, scene: SceneRef) -> bool:
+    def is_enabled(self, scene: SceneRef) -> bool:
         config = self.data.scenes.get(encode_ref(scene))
-        return config.disabled if config else False
+        return config.enabled if config else True
+
+    def disable_owned_games(self, scene: SceneRef) -> None:
+        self._get_or_create(scene).owned_games_enabled = False
+        self.save()
+
+    def enable_owned_games(self, scene: SceneRef) -> None:
+        config = self.data.scenes.get(encode_ref(scene))
+        if config and not config.owned_games_enabled:
+            config.owned_games_enabled = True
+            self.save()
+
+    def is_owned_games_enabled(self, scene: SceneRef) -> bool:
+        config = self.data.scenes.get(encode_ref(scene))
+        return config.owned_games_enabled if config else True
 
     def get_ignored_games(self, scene: SceneRef) -> list[str]:
         """返回指定场景的忽略播报游戏列表。"""
@@ -238,3 +271,52 @@ class SceneStore:
                 self.save()
                 return removed
         return None
+
+
+class OwnedGamesStore:
+    """独立持久化各 Steam 账号的已拥有游戏 AppID 基线（只增不减合并）。"""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self.data = self._load()
+
+    def _load(self) -> OwnedGamesDataStore:
+        if not self._path.exists():
+            return OwnedGamesDataStore()
+        try:
+            raw = self._path.read_bytes()
+            header = msgspec.json.decode(raw)
+            if not isinstance(header, dict) or header.get("version") != 1:
+                raise ValueError("需要 version=1")
+            return msgspec.json.decode(raw, type=OwnedGamesDataStore)
+        except (OSError, ValueError, TypeError, msgspec.DecodeError) as exc:
+            logger.warning(
+                f"读取已拥有游戏基线文件 {self._path} 失败，将重新建立基线: {exc!r}"
+            )
+            return OwnedGamesDataStore()
+
+    def save(self) -> None:
+        """通过临时文件原子替换保存已拥有游戏基线。"""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self._path.with_suffix(self._path.suffix + ".tmp")
+        temporary.write_bytes(msgspec.json.encode(self.data))
+        temporary.replace(self._path)
+
+    def has_baseline(self, steam_id: str) -> bool:
+        return steam_id in self.data.owned
+
+    def get_known_ids(self, steam_id: str) -> set[str]:
+        return set(self.data.owned.get(steam_id, ()))
+
+    def merge_baseline(self, steam_id: str, app_ids: Iterable[str]) -> bool:
+        """以只增不减的并集方式合并基线，返回基线是否发生变化。"""
+        incoming = {app_id for app_id in app_ids if app_id}
+        if steam_id not in self.data.owned:
+            self.data.owned[steam_id] = sorted(incoming)
+            return True
+        existing = set(self.data.owned[steam_id])
+        merged = existing | incoming
+        if merged == existing:
+            return False
+        self.data.owned[steam_id] = sorted(merged)
+        return True

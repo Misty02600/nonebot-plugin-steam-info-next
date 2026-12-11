@@ -441,3 +441,120 @@ async def test_fetch_scene_avatar_caches_with_ttl_and_falls_back_to_default(
         )
     finally:
         await client.aclose()
+
+
+async def test_get_owned_games_store_info_and_header_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        params = dict(request.url.params)
+        calls.append((url, params))
+        if "GetOwnedGames" in url:
+            if params.get("key") == "bad-key":
+                return httpx.Response(403)
+            sid = params.get("steamid")
+            if sid == "1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "response": {
+                            "game_count": 2,
+                            "games": [
+                                {"appid": 1245620, "name": "ELDEN RING"},
+                                {"appid": 367520, "name": "Hollow Knight"},
+                            ],
+                        }
+                    },
+                )
+            if sid == "2":
+                return httpx.Response(200, json={"response": {"game_count": 0}})
+            return httpx.Response(200, json={"response": {}})
+
+        if "appdetails" in url:
+            appid = params.get("appids", "")
+            if appid == "1245620":
+                return httpx.Response(
+                    200,
+                    json={
+                        "1245620": {
+                            "success": True,
+                            "data": {
+                                "type": "game",
+                                "name": "艾尔登法环",
+                                "is_free": False,
+                                "price_overview": {
+                                    "discount_percent": 40,
+                                    "initial_formatted": "¥ 298.00",
+                                    "final_formatted": "¥ 178.80",
+                                },
+                            },
+                        }
+                    },
+                )
+            if appid == "999001":
+                return httpx.Response(
+                    200,
+                    json={
+                        "999001": {
+                            "success": True,
+                            "data": {
+                                "type": "demo",
+                                "name": "Some Demo",
+                                "is_free": True,
+                            },
+                        }
+                    },
+                )
+            return httpx.Response(200, json={appid: {"success": False}})
+
+        if "/1245620/header.jpg" in url:
+            return httpx.Response(200, content=b"elden-header")
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(
+        api_keys=["bad-key", "good-key"], cache_dir=tmp_path, cache_ttl=10
+    )
+    try:
+        # 正常游戏库（含 Key 轮换）且固定传 include_played_free_games=1
+        owned = await client.get_owned_games("1")
+        assert owned is not None
+        assert [(g.app_id, g.name) for g in owned] == [
+            ("1245620", "ELDEN RING"),
+            ("367520", "Hollow Knight"),
+        ]
+        assert calls[-1][1]["include_played_free_games"] == "1"
+
+        # 公开 0 款返回空列表；私密库返回 None
+        assert await client.get_owned_games("2") == []
+        assert await client.get_owned_games("3") is None
+
+        # appdetails 解析与内存缓存去重
+        before_store = len(calls)
+        info = await client.fetch_store_app_info("1245620")
+        assert info is not None
+        assert info.app_type == "game"
+        assert info.name == "艾尔登法环"
+        assert info.discount_percent == 40
+        assert info.initial_price == "¥ 298.00"
+        assert info.final_price == "¥ 178.80"
+        assert await client.fetch_store_app_info("1245620") == info
+        assert len(calls) == before_store + 1
+
+        demo = await client.fetch_store_app_info("999001")
+        assert demo is not None
+        assert demo.app_type == "demo"
+        assert await client.fetch_store_app_info("777777") is None
+
+        # header.jpg 独立缓存与 404 空标记
+        assert await client.fetch_game_header("1245620") == b"elden-header"
+        assert (tmp_path / "game_header_1245620.jpg").read_bytes() == b"elden-header"
+        assert await client.fetch_game_header("404040") is None
+        assert (tmp_path / "game_header_404040_none").exists()
+    finally:
+        await client.aclose()

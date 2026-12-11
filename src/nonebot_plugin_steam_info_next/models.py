@@ -18,7 +18,8 @@ class BindRecord(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True)
 class SceneConfig(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True):
     """单个群或文字频道的配置。"""
 
-    disabled: bool = False
+    enabled: bool = True
+    owned_games_enabled: bool = True
     binds: list[BindRecord] = msgspec.field(default_factory=list)
     ignored_games: list[str] = msgspec.field(default_factory=list)
 
@@ -28,6 +29,13 @@ class SceneDataStore(msgspec.Struct, forbid_unknown_fields=True):
 
     version: int = 2
     scenes: dict[str, SceneConfig] = msgspec.field(default_factory=dict)
+
+
+class OwnedGamesDataStore(msgspec.Struct, forbid_unknown_fields=True):
+    """按 Steam ID 持久化的已拥有游戏 AppID 基线集合。"""
+
+    version: int = 1
+    owned: dict[str, list[str]] = msgspec.field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,3 +128,47 @@ class PlayChangeItem:
     status_label: str
     avatar_frame: bytes | None = None
     game_background: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OwnedGame:
+    """GetOwnedGames 返回的单条已拥有游戏条目。"""
+
+    app_id: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class StoreAppInfo:
+    """Steam 商店 appdetails 返回的应用类型、中文名称与国区价格摘要。"""
+
+    app_id: str
+    app_type: str | None = None
+    name: str | None = None
+    is_free: bool = False
+    discount_percent: int = 0
+    initial_price: str | None = None
+    final_price: str | None = None
+
+
+@dataclass(slots=True)
+class OwnedGameEntry:
+    """新游戏入库卡片中的单条游戏展示数据。"""
+
+    app_id: str
+    name: str
+    header: bytes | None = None
+    is_free: bool = False
+    discount_percent: int = 0
+    initial_price: str | None = None
+    final_price: str | None = None
+
+
+@dataclass(slots=True)
+class OwnedGamesCardItem:
+    """新游戏入库播报卡片中的单名玩家条目。"""
+
+    avatar: bytes
+    friend_name: str
+    games: list[OwnedGameEntry]
+    avatar_frame: bytes | None = None

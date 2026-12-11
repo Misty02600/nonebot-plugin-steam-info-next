@@ -71,6 +71,7 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
     from nonebot_plugin_steam_info_next.bot import availability as availability_mod
     from nonebot_plugin_steam_info_next.bot import tasks
     from nonebot_plugin_steam_info_next.config import Config
+    from nonebot_plugin_steam_info_next.infra.storage import OwnedGamesStore
     from nonebot_plugin_steam_info_next.services import SteamInfoState
 
     qq = QQBot(nonebot.get_adapter(QQAdapter), "10001")
@@ -91,7 +92,9 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
     monkeypatch.setattr(tasks, "skipped_scenes", set())
 
     state = SteamInfoState()
+    owned_store = OwnedGamesStore(tmp_path / "owned_games.json")
     cfg = SimpleNamespace(
+        steam_api_key=["k1"],
         steam_broadcast_type="none",
         steam_broadcast_send_delay=0.0,
         steam_disable_broadcast_on_startup=False,
@@ -99,18 +102,23 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
     )
     steam_client = SimpleNamespace(
         get_player_summaries=AsyncMock(return_value=[]),
+        get_owned_games=AsyncMock(return_value=None),
+        fetch_store_app_info=AsyncMock(return_value=None),
         fetch_avatar=AsyncMock(return_value=b"avatar"),
         fetch_avatar_frame=AsyncMock(return_value=None),
         fetch_game_icon=AsyncMock(return_value=None),
         fetch_game_background=AsyncMock(return_value=b"bg"),
+        fetch_game_header=AsyncMock(return_value=b"hdr"),
         fetch_scene_avatar=AsyncMock(return_value=b"scene-avatar"),
     )
     renderer = SimpleNamespace(
         render_friends_status=AsyncMock(return_value=b"\x89PNGfake"),
         render_play_changes=AsyncMock(return_value=b"\x89PNGfake"),
+        render_owned_games=AsyncMock(return_value=b"\x89PNGowned"),
     )
 
     monkeypatch.setattr(tasks, "get_store", lambda: scene_store)
+    monkeypatch.setattr(tasks, "get_owned_games_store", lambda: owned_store)
     monkeypatch.setattr(tasks, "get_steam_state", lambda: state)
     monkeypatch.setattr(tasks, "get_config", lambda: cfg)
     monkeypatch.setattr(tasks, "get_steam_client", lambda: steam_client)
@@ -126,6 +134,7 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
         qq_send=qq_send,
         discord_send=discord_send,
         store=scene_store,
+        owned_store=owned_store,
         store_path=tmp_path / "groups.json",
         state=state,
         config=cfg,
@@ -770,3 +779,116 @@ async def test_all_broadcast_resolves_scene_display_with_parent_and_error_fallba
         b"scene-avatar",
         "1001",
     )
+
+
+async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+
+    from nonebot_plugin_steam_info_next.models import OwnedGame, StoreAppInfo
+
+    r = task_rig
+    # 即使全局 STEAM_BROADCAST_TYPE=none 且 1001 禁用了游玩状态播报，入库播报仍独立出图
+    r.config.steam_broadcast_type = "none"
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    r.store.bind(r.refs.qq, r.refs.user2, "steam-private")
+    r.store.disable(r.refs.qq)
+    r.store.add_ignored_game(r.refs.qq, "1245620")
+    r.store.bind(r.refs.qq2, r.refs.user, "steam-1")
+    # 2 群关闭新游戏入库播报
+    r.store.disable_owned_games(r.refs.qq2)
+
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface(
+            [
+                SimpleNamespace(id="1001", type=SceneType.GROUP),
+                SimpleNamespace(id="1002", type=SceneType.GROUP),
+            ]
+        ),
+    )
+    await r.availability.initialize(r.qq)
+
+    # 预填 SteamInfoState 里的昵称缓存
+    r.state.update([_summary("steam-1")], now=1000)
+
+    owned_by_id: dict[str, list[OwnedGame] | None] = {
+        "steam-1": [OwnedGame("367520", "Hollow Knight")],
+        "steam-private": None,
+    }
+    r.client.get_owned_games = AsyncMock(side_effect=lambda sid: owned_by_id.get(sid))
+
+    store_info = {
+        "1245620": StoreAppInfo(
+            app_id="1245620",
+            app_type="game",
+            name="艾尔登法环",
+            discount_percent=40,
+            initial_price="¥ 298.00",
+            final_price="¥ 178.80",
+        ),
+        "999001": StoreAppInfo(app_id="999001", app_type="demo", name="Trial Demo"),
+        "431960": StoreAppInfo(
+            app_id="431960", app_type="application", name="Wallpaper Engine"
+        ),
+    }
+    r.client.fetch_store_app_info = AsyncMock(
+        side_effect=lambda app_id: store_info.get(app_id)
+    )
+
+    # 1. 首轮只建立基线，绝不播报，且私密库不写基线
+    await r.tasks.run_owned_games_cycle()
+    r.qq_send.assert_not_awaited()
+    assert r.owned_store.get_known_ids("steam-1") == {"367520"}
+    assert not r.owned_store.has_baseline("steam-private")
+
+    # 2. 第二轮新增：正式游戏 + Demo + Wallpaper Engine + 无商店详情游戏
+    #    Demo 被过滤，steam ignore 不影响入库播报，正常渲染仅发图片（不附带文字），1002 关闭不收
+    owned_by_id["steam-1"] = [
+        OwnedGame("367520", "Hollow Knight"),
+        OwnedGame("1245620", "ELDEN RING"),
+        OwnedGame("999001", "Trial Demo"),
+        OwnedGame("431960", "Wallpaper Engine"),
+        OwnedGame("555555", "Unknown Indie"),
+    ]
+    await r.tasks.run_owned_games_cycle()
+    r.qq_send.assert_awaited_once()
+    assert r.qq_send.await_args.kwargs["group_id"] == 1001
+    sent_msg = r.qq_send.await_args.kwargs["message"]
+    assert any(seg.type == "image" for seg in sent_msg)
+    assert not any(seg.type == "text" for seg in sent_msg)
+
+    r.renderer.render_owned_games.assert_awaited_once()
+    rendered_items = r.renderer.render_owned_games.await_args.args[0]
+    assert len(rendered_items) == 1
+    assert [g.app_id for g in rendered_items[0].games] == [
+        "431960",
+        "555555",
+        "1245620",
+    ]
+
+    # 3. 退库/漏返后再次出现同一款游戏：只增不减基线保证不重复播报
+    r.qq_send.reset_mock()
+    owned_by_id["steam-1"] = [OwnedGame("367520", "Hollow Knight")]
+    await r.tasks.run_owned_games_cycle()
+    owned_by_id["steam-1"] = [
+        OwnedGame("367520", "Hollow Knight"),
+        OwnedGame("1245620", "ELDEN RING"),
+    ]
+    await r.tasks.run_owned_games_cycle()
+    r.qq_send.assert_not_awaited()
+
+    # 4. 卡片渲染异常时自动降级发送纯文本，不丢入库播报
+    r.renderer.render_owned_games = AsyncMock(side_effect=RuntimeError("render fail"))
+    owned_by_id["steam-1"] = [
+        OwnedGame("367520", "Hollow Knight"),
+        OwnedGame("1245620", "ELDEN RING"),
+        OwnedGame("2379780", "Balatro"),
+    ]
+    await r.tasks.run_owned_games_cycle()
+    r.qq_send.assert_awaited_once()
+    fallback_msg = r.qq_send.await_args.kwargs["message"]
+    assert "steam-1 现在拥有了《Balatro》" in str(fallback_msg)
+    assert not any(seg.type == "image" for seg in fallback_msg)

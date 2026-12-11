@@ -17,13 +17,24 @@ import httpx
 from bs4 import BeautifulSoup, Tag
 from nonebot.log import logger
 
-from ..models import AchievementItem, PlayerProfile, PlayerSummary, RecentGame
+from ..models import (
+    AchievementItem,
+    OwnedGame,
+    PlayerProfile,
+    PlayerSummary,
+    RecentGame,
+    StoreAppInfo,
+)
 from ..utils import STEAM_ID_OFFSET
 
 ICONS_DIR = Path(__file__).parent / "assets" / "icons"
 STEAM_SUMMARIES_URL = (
     "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/"
 )
+STEAM_OWNED_GAMES_URL = (
+    "https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/"
+)
+STEAM_STORE_APPDETAILS_URL = "https://store.steampowered.com/api/appdetails"
 STEAM_GAME_HERO_URL = (
     "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/library_hero.jpg"
 )
@@ -32,6 +43,8 @@ STEAM_GAME_HEADER_URL = (
 )
 _NONE_CACHE_SUFFIX = "none"
 _GAME_CACHE_TTL_MULTIPLIER = 30
+_STORE_INFO_TTL = 3600.0
+_STORE_INFO_FAIL_TTL = 300.0
 _DEFAULT_TIMEOUT = httpx.Timeout(15.0)
 _MAX_ASSET_CONCURRENCY = 4
 
@@ -114,6 +127,7 @@ class SteamAPIClient:
         )
         self._http: httpx.AsyncClient | None = None
         self._asset_semaphore = asyncio.Semaphore(_MAX_ASSET_CONCURRENCY)
+        self._store_app_cache: dict[str, tuple[float, StoreAppInfo | None]] = {}
         self._default_avatar = (ICONS_DIR / "unknown_avatar.jpg").read_bytes()
         self._default_achievement = (
             ICONS_DIR / "default_achievement_image.png"
@@ -153,7 +167,9 @@ class SteamAPIClient:
                 combined.extend(batch)
             return combined
 
-        payload = await self._request_summaries_with_retry(steam_ids)
+        payload = await self._request_web_api_with_retry(
+            STEAM_SUMMARIES_URL, {"steamids": ",".join(steam_ids)}
+        )
         if payload is None:
             logger.warning("所有 Steam API Key 均未能获取玩家信息")
             return []
@@ -178,7 +194,9 @@ class SteamAPIClient:
         Raises:
             SteamAPIUnavailable: 所有 API Key 均未拿到合法响应。
         """
-        payload = await self._request_summaries_with_retry([steam_id], max_retries=0)
+        payload = await self._request_web_api_with_retry(
+            STEAM_SUMMARIES_URL, {"steamids": steam_id}, max_retries=0
+        )
         if not isinstance(payload, dict):
             raise SteamAPIUnavailable("Steam API 暂时不可用")
         response_body = payload.get("response")
@@ -193,6 +211,122 @@ class SteamAPIClient:
                 if parsed is not None:
                     return parsed
         return None
+
+    async def get_owned_games(self, steam_id: str) -> list[OwnedGame] | None:
+        """获取指定 Steam 账号的公开已拥有游戏列表（含玩过的免费游戏）；私密或失败返回 None。"""
+        async with self._asset_semaphore:
+            payload = await self._request_web_api_with_retry(
+                STEAM_OWNED_GAMES_URL,
+                {
+                    "steamid": steam_id,
+                    "include_appinfo": "1",
+                    "include_played_free_games": "1",
+                    "format": "json",
+                },
+            )
+        if not isinstance(payload, dict):
+            return None
+        body = payload.get("response")
+        if not isinstance(body, dict):
+            return None
+        raw_games = body.get("games")
+        if isinstance(raw_games, list):
+            games: list[OwnedGame] = []
+            for raw in raw_games:
+                if not isinstance(raw, dict):
+                    continue
+                raw_appid = raw.get("appid")
+                if raw_appid is None:
+                    continue
+                app_id = str(raw_appid).strip()
+                if not app_id:
+                    continue
+                games.append(
+                    OwnedGame(
+                        app_id=app_id,
+                        name=str(raw.get("name") or app_id),
+                    )
+                )
+            return games
+        # 公开且确实拥有 0 款游戏时 Steam 返回 {"game_count": 0}，私密库则返回空 dict。
+        if body.get("game_count") == 0:
+            return []
+        return None
+
+    async def fetch_store_app_info(self, app_id: str) -> StoreAppInfo | None:
+        """查询 Steam 商店 appdetails 获取应用类型、官方中文名与国区价格（带进程内短缓存）。"""
+        cleaned = app_id.strip()
+        if not cleaned or not (cleaned.isascii() and cleaned.isdecimal()):
+            return None
+
+        now = time.monotonic()
+        cached = self._store_app_cache.get(cleaned)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+
+        try:
+            async with self._asset_semaphore:
+                response = await self._get_http().get(
+                    STEAM_STORE_APPDETAILS_URL,
+                    params={"appids": cleaned, "cc": "cn", "l": "schinese"},
+                )
+            if response.status_code != 200:
+                self._store_app_cache[cleaned] = (now + _STORE_INFO_FAIL_TTL, None)
+                return None
+            payload = response.json()
+        except Exception as exc:
+            logger.debug(f"查询 Steam 商店应用 {cleaned} 信息失败: {exc!r}")
+            self._store_app_cache[cleaned] = (now + _STORE_INFO_FAIL_TTL, None)
+            return None
+
+        entry = payload.get(cleaned) if isinstance(payload, dict) else None
+        data = (
+            entry.get("data")
+            if isinstance(entry, dict) and entry.get("success") is True
+            else None
+        )
+        if not isinstance(data, dict):
+            self._store_app_cache[cleaned] = (now + _STORE_INFO_FAIL_TTL, None)
+            return None
+
+        raw_type = data.get("type")
+        app_type = (
+            raw_type.strip().lower()
+            if isinstance(raw_type, str) and raw_type.strip()
+            else None
+        )
+        raw_name = data.get("name")
+        name = (
+            raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        )
+        is_free = bool(data.get("is_free", False))
+
+        discount_percent = 0
+        initial_price: str | None = None
+        final_price: str | None = None
+        price_overview = data.get("price_overview")
+        if isinstance(price_overview, dict):
+            raw_discount = price_overview.get("discount_percent")
+            if isinstance(raw_discount, int):
+                discount_percent = max(0, raw_discount)
+            raw_initial = price_overview.get("initial_formatted")
+            if isinstance(raw_initial, str) and raw_initial.strip():
+                initial_price = raw_initial.strip()
+            raw_final = price_overview.get("final_formatted")
+            if isinstance(raw_final, str) and raw_final.strip():
+                final_price = raw_final.strip()
+
+        info = StoreAppInfo(
+            app_id=cleaned,
+            app_type=app_type,
+            name=name,
+            is_free=is_free,
+            discount_percent=discount_percent,
+            initial_price=initial_price,
+            final_price=final_price,
+        )
+        self._store_app_cache[cleaned] = (now + _STORE_INFO_TTL, info)
+        return info
 
     def _cache_path(self, filename: str) -> Path | None:
         return self._cache_dir / filename if self._cache_dir is not None else None
@@ -290,11 +424,25 @@ class SteamAPIClient:
         命中的背景图按较长 TTL 磁盘缓存（默认 30 天）；仅当两个来源均明确返回 404 时
         写入常规 TTL 空标记缓存，网络或服务端异常不写空标记以便后续重试。
         """
+        return await self._fetch_game_asset(
+            app_id, "game_bg", (STEAM_GAME_HERO_URL, STEAM_GAME_HEADER_URL)
+        )
+
+    async def fetch_game_header(self, app_id: str) -> bytes | None:
+        """获取 Steam 游戏商店横幅封面图（header.jpg），复用长 TTL 磁盘缓存与 404 空标记。"""
+        return await self._fetch_game_asset(
+            app_id, "game_header", (STEAM_GAME_HEADER_URL,)
+        )
+
+    async def _fetch_game_asset(
+        self, app_id: str, cache_prefix: str, url_templates: Sequence[str]
+    ) -> bytes | None:
+        """按候选 URL 顺序拉取游戏静态图片，支持长 TTL 磁盘缓存与全 404 短 TTL 空标记。"""
         cleaned = app_id.strip()
         if not cleaned or not (cleaned.isascii() and cleaned.isdecimal()):
             return None
-        cache_file = self._cache_path(f"game_bg_{cleaned}.jpg")
-        none_marker = self._cache_path(f"game_bg_{cleaned}_{_NONE_CACHE_SUFFIX}")
+        cache_file = self._cache_path(f"{cache_prefix}_{cleaned}.jpg")
+        none_marker = self._cache_path(f"{cache_prefix}_{cleaned}_{_NONE_CACHE_SUFFIX}")
         if cache_file is not None:
             cached = await self._read_fresh_cache(cache_file, ttl=self._game_cache_ttl)
             if cached is not None:
@@ -305,7 +453,7 @@ class SteamAPIClient:
             return None
 
         all_not_found = True
-        for url_tpl in (STEAM_GAME_HERO_URL, STEAM_GAME_HEADER_URL):
+        for url_tpl in url_templates:
             url = url_tpl.format(app_id=cleaned)
             try:
                 async with self._asset_semaphore:
@@ -504,14 +652,14 @@ class SteamAPIClient:
         )
         return AchievementItem(name=name, image=image)
 
-    async def _request_summaries_with_retry(
+    async def _request_web_api_with_retry(
         self,
-        steam_ids: Sequence[str],
+        url: str,
+        params: dict[str, str],
         *,
         max_retries: int | None = None,
     ) -> dict[str, Any] | None:
-        """带限流退避与 Key 轮换的 GetPlayerSummaries 请求。"""
-        steamids_str = ",".join(steam_ids)
+        """带限流退避与 Key 轮换的 Steam Web API JSON 请求。"""
         http = self._get_http()
         retries = self._max_retries if max_retries is None else max_retries
 
@@ -519,8 +667,8 @@ class SteamAPIClient:
             for attempt in range(retries + 1):
                 try:
                     response = await http.get(
-                        STEAM_SUMMARIES_URL,
-                        params={"key": api_key, "steamids": steamids_str},
+                        url,
+                        params={"key": api_key, **params},
                     )
                 except httpx.RequestError as exc:
                     reason = f"网络异常（{type(exc).__name__}）"

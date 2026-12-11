@@ -22,6 +22,13 @@ async def _is_ignore_view(
     return not result.find("ignore.add") and not result.find("ignore.del")
 
 
+async def _is_library_view(
+    _event: Event, _bot: Bot, _state: T_State, result: Arparma
+) -> bool:
+    """仅在未命中 library 下的嵌套子命令时放行查看。"""
+    return not result.find("library.on") and not result.find("library.off")
+
+
 steam_cmd = on_alconna(
     Alconna(
         "steam",
@@ -62,6 +69,12 @@ steam_cmd = on_alconna(
             ),
             help_text="查看或管理忽略播报的游戏列表",
         ),
+        Subcommand(
+            "library",
+            Subcommand("on", help_text="开启新游戏入库播报（仅管理员）"),
+            Subcommand("off", help_text="关闭新游戏入库播报（仅管理员）"),
+            help_text="查看或管理新游戏入库播报开关",
+        ),
         Subcommand("enable", help_text="启用当前群或频道的 Steam 播报（仅管理员）"),
         Subcommand("disable", help_text="禁用当前群或频道的 Steam 播报（仅管理员）"),
         meta=CommandMeta(
@@ -87,5 +100,10 @@ steam_info_cmd = steam_cmd.dispatch("info", block=True)
 steam_ignore_cmd = steam_cmd.dispatch("ignore", additional=_is_ignore_view, block=True)
 steam_ignore_add_cmd = steam_cmd.dispatch("ignore.add", block=True)
 steam_ignore_del_cmd = steam_cmd.dispatch("ignore.del", block=True)
+steam_library_cmd = steam_cmd.dispatch(
+    "library", additional=_is_library_view, block=True
+)
+steam_library_on_cmd = steam_cmd.dispatch("library.on", block=True)
+steam_library_off_cmd = steam_cmd.dispatch("library.off", block=True)
 steam_enable_cmd = steam_cmd.dispatch("enable", block=True)
 steam_disable_cmd = steam_cmd.dispatch("disable", block=True)

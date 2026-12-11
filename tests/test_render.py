@@ -178,3 +178,71 @@ async def test_render_player_profile_and_missing_font_fallback(tmp_path: Path) -
     png = await renderer.render_player_profile(profile, "123456")
     assert png.startswith(PNG_MAGIC)
     assert len(png) > 1000
+
+
+async def test_render_owned_games_supports_single_multi_discount_and_fallback() -> None:
+    from nonebot_plugin_steam_info_next.models import (
+        OwnedGameEntry,
+        OwnedGamesCardItem,
+    )
+
+    renderer = _make_renderer()
+    avatar = _sample_icon_bytes()
+    header = _sample_header_bytes()
+
+    single = await renderer.render_owned_games(
+        [
+            OwnedGamesCardItem(
+                avatar=avatar,
+                friend_name="Alice",
+                games=[
+                    OwnedGameEntry(
+                        app_id="2358720",
+                        name="黑神话：悟空",
+                        header=header,
+                        final_price="¥ 268.00",
+                    )
+                ],
+            )
+        ]
+    )
+    stacked = await renderer.render_owned_games(
+        [
+            OwnedGamesCardItem(
+                avatar=avatar,
+                friend_name="Alice",
+                games=[
+                    OwnedGameEntry(
+                        app_id="2358720",
+                        name="黑神话：悟空",
+                        header=header,
+                        final_price="¥ 268.00",
+                    )
+                ],
+            ),
+            OwnedGamesCardItem(
+                avatar=avatar,
+                avatar_frame=avatar,
+                friend_name="Bob",
+                games=[
+                    OwnedGameEntry(
+                        app_id="1245620",
+                        name="艾尔登法环",
+                        header=header,
+                        discount_percent=40,
+                        initial_price="¥ 298.00",
+                        final_price="¥ 178.80",
+                    ),
+                    OwnedGameEntry(
+                        app_id="999",
+                        name="Free Game",
+                        header=None,
+                        is_free=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    assert single.startswith(PNG_MAGIC)
+    assert stacked.startswith(PNG_MAGIC)
+    assert len(stacked) > len(single)

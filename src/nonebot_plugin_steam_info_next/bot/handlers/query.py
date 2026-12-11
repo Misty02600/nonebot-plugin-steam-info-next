@@ -26,6 +26,7 @@ Steam Info 命令列表：
 - steam check：查看当前群或频道的 Steam 好友状态图
 - steam info [<@用户|SteamID|好友代码>]：查看 Steam 个人主页卡片
 - steam ignore [(add|del) <游戏名|AppID>]：查看或管理忽略播报的游戏列表（增删需管理员）
+- steam library [on|off]：查看或管理新游戏入库播报开关（开关需管理员）
 - steam (enable|disable)：启用或禁用播报（仅管理员）"""
 
 

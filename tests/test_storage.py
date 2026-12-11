@@ -48,19 +48,19 @@ def test_scene_store_bind_watch_claim_and_reload(tmp_path: Path, identities) -> 
     assert store.get_all_steam_ids(identities.discord) == ["76561198000000002"]
 
     store.disable(identities.qq)
-    assert store.is_disabled(identities.qq)
+    assert not store.is_enabled(identities.qq)
     assert store.get_enabled_scenes() == [identities.discord]
 
     # 重新实例化后从磁盘无损还原（含 user_ref=None 的监听号）
     reloaded = SceneStore(path)
-    assert reloaded.is_disabled(identities.qq)
+    assert not reloaded.is_enabled(identities.qq)
     binds = reloaded.get_binds(identities.qq)
     assert len(binds) == 3
     watch = next(r for r in binds if r.steam_id == "76561198000000005")
     assert watch.user_ref is None
 
     reloaded.enable(identities.qq)
-    assert not reloaded.is_disabled(identities.qq)
+    assert reloaded.is_enabled(identities.qq)
 
     removed_user = reloaded.remove_bind(identities.qq, identities.user)
     assert removed_user is not None
@@ -180,3 +180,72 @@ def test_scene_store_ignored_games_compat_and_crud(tmp_path: Path, identities) -
     assert reloaded.remove_ignored_game(identities.qq, "431960") == "431960"
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert "ignored_games" not in saved["scenes"][scene_key]
+
+
+def test_scene_store_owned_games_toggle_and_owned_games_store(
+    tmp_path: Path, identities
+) -> None:
+    from nonebot_plugin_uniref import encode_ref
+
+    from nonebot_plugin_steam_info_next.infra.storage import (
+        OwnedGamesStore,
+        SceneStore,
+    )
+
+    groups_path = tmp_path / "groups.json"
+    store = SceneStore(groups_path)
+    store.bind(identities.qq, identities.user, "76561198000000001")
+    store.bind(identities.qq2, identities.user2, "76561198000000002")
+    assert store.is_owned_games_enabled(identities.qq)
+
+    # 禁用游玩状态播报不影响入库播报启用名单（两套开关彻底独立）
+    store.disable(identities.qq)
+    assert not store.is_enabled(identities.qq)
+    assert store.get_enabled_scenes() == [identities.qq2]
+    assert store.get_owned_games_enabled_scenes() == [identities.qq, identities.qq2]
+
+    store.disable_owned_games(identities.qq)
+    assert not store.is_owned_games_enabled(identities.qq)
+    assert store.get_owned_games_enabled_scenes() == [identities.qq2]
+    reloaded = SceneStore(groups_path)
+    assert not reloaded.is_owned_games_enabled(identities.qq)
+    saved_disabled = json.loads(groups_path.read_text(encoding="utf-8"))
+    assert saved_disabled["scenes"][encode_ref(identities.qq)]["enabled"] is False
+    assert (
+        saved_disabled["scenes"][encode_ref(identities.qq)]["owned_games_enabled"]
+        is False
+    )
+
+    reloaded.enable(identities.qq)
+    reloaded.enable_owned_games(identities.qq)
+    assert reloaded.is_enabled(identities.qq)
+    assert reloaded.is_owned_games_enabled(identities.qq)
+    saved = json.loads(groups_path.read_text(encoding="utf-8"))
+    assert "enabled" not in saved["scenes"][encode_ref(identities.qq)]
+    assert "owned_games_enabled" not in saved["scenes"][encode_ref(identities.qq)]
+
+    # OwnedGamesStore：首次建基线、只增不减合并、持久化与损坏回退
+    owned_path = tmp_path / "owned_games.json"
+    owned_store = OwnedGamesStore(owned_path)
+    assert not owned_store.has_baseline("steam-1")
+    assert owned_store.merge_baseline("steam-1", ["367520", "1245620"])
+    assert owned_store.has_baseline("steam-1")
+    assert owned_store.get_known_ids("steam-1") == {"367520", "1245620"}
+
+    # 子集不会删掉旧记录，仅新增项触发变更
+    assert not owned_store.merge_baseline("steam-1", ["367520"])
+    assert owned_store.get_known_ids("steam-1") == {"367520", "1245620"}
+    assert owned_store.merge_baseline("steam-1", ["2379780"])
+    owned_store.save()
+
+    reloaded_owned = OwnedGamesStore(owned_path)
+    assert reloaded_owned.get_known_ids("steam-1") == {
+        "367520",
+        "1245620",
+        "2379780",
+    }
+
+    # 损坏的基线文件安全回退为空基线，不阻断启动
+    owned_path.write_text("{broken json", encoding="utf-8")
+    recovered = OwnedGamesStore(owned_path)
+    assert not recovered.has_baseline("steam-1")

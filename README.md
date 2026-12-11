@@ -39,6 +39,7 @@ STEAM_API_KEY=["你的 Steam Web API Key"]
 | `steam check` | 渲染当前场景好友状态总览图 | 成员 |
 | `steam info [<@用户\|SteamID\|好友代码>]` | 渲染 Steam 个人主页卡片 | 成员 |
 | `steam ignore [(add\|del) <游戏名\|AppID>]` | 查看或管理忽略播报的游戏列表 | 成员 / 管理员 |
+| `steam library [on\|off]` | 查看或管理新游戏入库播报开关 | 成员 / 管理员 |
 | `steam enable` | 启用当前场景 Steam 播报 | 管理员 |
 | `steam disable` | 禁用当前场景 Steam 播报 | 管理员 |
 

@@ -14,11 +14,14 @@ from nonebot_plugin_alconna import Image, SerializeFailed, Target, Text, UniMess
 from nonebot_plugin_apscheduler import scheduler
 from nonebot_plugin_uniref import SceneRef, encode_ref
 
-from ..models import TrackedPlayer
+from ..models import OwnedGame, PlayerSummary, StoreAppInfo, TrackedPlayer
 from ..services import (
     build_friend_status_items,
+    build_owned_games_card_items,
     build_play_change_items,
+    diff_new_owned_games,
     filter_ignored_games,
+    format_owned_games_broadcast,
     format_play_changes,
 )
 from .availability import resolve_scene_display
@@ -26,6 +29,7 @@ from .runtime import (
     close_resources,
     get_availability,
     get_config,
+    get_owned_games_store,
     get_renderer,
     get_steam_client,
     get_steam_state,
@@ -49,6 +53,7 @@ class _SceneBaseline:
 baselines: dict[SceneRef, _SceneBaseline] = {}
 skipped_scenes: set[SceneRef] = set()
 cycle_lock = asyncio.Lock()
+OWNED_GAMES_POLL_INTERVAL = 1800
 
 
 async def broadcast_steam_info(
@@ -61,7 +66,7 @@ async def broadcast_steam_info(
 ) -> bool:
     """比较单个场景的新旧好友状态并向已确认目标发送播报消息。"""
     scene_store = get_store()
-    if scene_store.is_disabled(scene):
+    if not scene_store.is_enabled(scene):
         return False
 
     cfg = get_config()
@@ -108,7 +113,7 @@ async def broadcast_steam_info(
             )
 
     # 渲染期间若被禁用，取消投递过期消息。
-    if scene_store.is_disabled(scene):
+    if not scene_store.is_enabled(scene):
         return False
 
     uni_msg = (
@@ -209,7 +214,7 @@ async def run_cycle(*, warmup_only: bool = False) -> None:
         delivery = availability.resolve_delivery(scene, online_bots)
         if (
             delivery is None
-            or scene_store.is_disabled(scene)
+            or not scene_store.is_enabled(scene)
             or delivery[0].adapter.get_name() != item.adapter_name
         ):
             baselines.pop(scene, None)
@@ -268,6 +273,148 @@ async def fetch_and_broadcast_steam_info() -> None:
         await run_cycle()
 
 
+async def run_owned_games_cycle() -> None:
+    """低频轮询已拥有游戏列表，首次建基线，后续按场景独立播报新游戏入库清单卡片。
+
+    主要阶段：
+    1. 收集开启入库播报且当前可达的场景（独立于游玩状态播报开关）与去重 Steam ID；
+    2. 并发拉取 GetOwnedGames，跳过私密/失败账号，首次建基线、后续算差集并落盘；
+    3. 仅对新增 AppID 查商店 appdetails，默认过滤 Demo 并取中文名/国区价格；
+    4. 按场景渲染清单卡片并发送纯图片（渲染失败时降级为纯文本）。
+    """
+    cfg = get_config()
+    if not cfg.steam_api_key:
+        return
+
+    scene_store = get_store()
+    owned_store = get_owned_games_store()
+    availability = get_availability()
+    online_bots = list(nonebot.get_bots().values())
+
+    selected: list[tuple[SceneRef, list[str], Bot, Target]] = []
+    for scene in scene_store.get_owned_games_enabled_scenes():
+        delivery = availability.resolve_delivery(scene, online_bots)
+        if delivery is None:
+            continue
+        steam_ids = scene_store.get_all_steam_ids(scene)
+        if steam_ids:
+            bot, target = delivery
+            selected.append((scene, steam_ids, bot, target))
+
+    unique_ids = sorted({sid for _, ids, _, _ in selected for sid in ids})
+    if not unique_ids:
+        return
+
+    client = get_steam_client()
+    results = await asyncio.gather(*(client.get_owned_games(sid) for sid in unique_ids))
+
+    raw_additions: dict[str, list[OwnedGame]] = {}
+    dirty = False
+    for steam_id, current_games in zip(unique_ids, results, strict=True):
+        if current_games is None:
+            continue
+        current_ids = [game.app_id for game in current_games]
+        if not owned_store.has_baseline(steam_id):
+            owned_store.merge_baseline(steam_id, current_ids)
+            dirty = True
+            logger.info(
+                f"首次建立 Steam 账号 {steam_id} 游戏库基线，共 {len(current_games)} 款游戏"
+            )
+            continue
+
+        added = diff_new_owned_games(owned_store.get_known_ids(steam_id), current_games)
+        if owned_store.merge_baseline(steam_id, current_ids):
+            dirty = True
+        if added:
+            raw_additions[steam_id] = added
+
+    if dirty:
+        owned_store.save()
+    if not raw_additions:
+        return
+
+    # 仅对本轮新增 AppID 查一次商店信息，过滤 Demo 并获取中文名与国区价格。
+    added_app_ids = list(
+        dict.fromkeys(game.app_id for games in raw_additions.values() for game in games)
+    )
+    store_infos = await asyncio.gather(
+        *(client.fetch_store_app_info(app_id) for app_id in added_app_ids)
+    )
+    store_info_by_id: dict[str, StoreAppInfo | None] = dict(
+        zip(added_app_ids, store_infos, strict=True)
+    )
+
+    filtered_additions: dict[str, list[OwnedGame]] = {}
+    for steam_id, games in raw_additions.items():
+        non_demo = [
+            game
+            for game in games
+            if (info := store_info_by_id.get(game.app_id)) is None
+            or info.app_type != "demo"
+        ]
+        if non_demo:
+            filtered_additions[steam_id] = non_demo
+    if not filtered_additions:
+        return
+
+    # 优先复用 60 秒轮询内存里的玩家摘要，缺失时批量补查一次 GetPlayerSummaries。
+    summary_by_id: dict[str, PlayerSummary] = {
+        tracked.summary.steam_id: tracked.summary
+        for tracked in get_steam_state().get_players(list(filtered_additions))
+    }
+    missing_ids = [sid for sid in filtered_additions if sid not in summary_by_id]
+    if missing_ids:
+        for player in await client.get_player_summaries(missing_ids):
+            summary_by_id[player.steam_id] = player
+
+    renderer = get_renderer()
+    for index, (scene, steam_ids, bot, target) in enumerate(selected):
+        scene_additions: list[tuple[PlayerSummary, list[OwnedGame]]] = []
+        for steam_id in steam_ids:
+            games = filtered_additions.get(steam_id)
+            if not games:
+                continue
+            player = summary_by_id.get(steam_id) or PlayerSummary(
+                steam_id=steam_id,
+                persona_name=steam_id,
+                avatar_full="",
+                avatar_hash="",
+                persona_state=0,
+            )
+            scene_additions.append((player, games))
+
+        if not scene_additions:
+            continue
+
+        try:
+            card_items = await build_owned_games_card_items(
+                scene_additions, client, store_info_by_id
+            )
+            image_bytes = await renderer.render_owned_games(card_items)
+        except Exception as exc:
+            logger.warning(
+                f"渲染场景 {encode_ref(scene)} 新游戏入库卡片失败，降级为纯文本播报: {exc!r}"
+            )
+            text_content = format_owned_games_broadcast(
+                [(player.persona_name, games) for player, games in scene_additions],
+                store_info_by_id,
+            )
+            uni_msg = UniMessage([Text(text_content)])
+        else:
+            uni_msg = UniMessage([Image(raw=image_bytes)])
+
+        try:
+            await uni_msg.send(target=target, bot=bot)
+        except (ActionFailed, SerializeFailed) as exc:
+            logger.warning(
+                f"向场景 {encode_ref(scene)} 发送 Steam 新游戏入库播报失败: {exc!r}"
+            )
+            continue
+
+        if cfg.steam_broadcast_send_delay > 0 and index < len(selected) - 1:
+            await asyncio.sleep(cfg.steam_broadcast_send_delay)
+
+
 driver = nonebot.get_driver()
 driver.on_bot_connect(initialize_bot)
 driver.on_bot_disconnect(disconnect_bot)
@@ -276,10 +423,18 @@ driver.on_shutdown(close_resources)
 
 @driver.on_startup
 async def register_scheduled_jobs() -> None:
+    cfg = get_config()
     scheduler.add_job(
         fetch_and_broadcast_steam_info,
         "interval",
-        seconds=get_config().steam_request_interval,
+        seconds=cfg.steam_request_interval,
         id="steam_info_next_poll",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        run_owned_games_cycle,
+        "interval",
+        seconds=OWNED_GAMES_POLL_INTERVAL,
+        id="steam_info_next_owned_games",
         replace_existing=True,
     )
