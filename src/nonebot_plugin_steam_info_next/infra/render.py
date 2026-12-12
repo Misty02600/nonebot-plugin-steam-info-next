@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import colorsys
 import math
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import time
@@ -33,12 +31,11 @@ ASSETS_DIR = Path(__file__).parent / "assets"
 ICONS_DIR = ASSETS_DIR / "icons"
 STYLESHEET_TEXT = (ASSETS_DIR / "styles.css").read_text(encoding="utf-8")
 
-FRIENDS_CARD_WIDTH = 400
+FRIENDS_CARD_WIDTH = 460
 PLAY_CHANGE_CARD_WIDTH = 440
 OWNED_GAMES_CARD_WIDTH = 440
 STORE_GAME_CARD_WIDTH = 540
 PROFILE_CARD_WIDTH = 1920
-PROFILE_MIN_HEIGHT_DEFAULT = 1080
 PROFILE_MAX_ACHIEVEMENT_ICONS = 5
 WALL_UNIT_W = 36
 WALL_UNIT_H = 54
@@ -55,178 +52,323 @@ _STATIC_ICON_NAMES = (
     "zzz_online.png",
     "zzz_gaming.png",
     "default_header_image.jpg",
+    "unknown_avatar.jpg",
     "perfect_ribbon.svg",
+    "achievement_trophy.svg",
     "bg_dots.png",
 )
-_PROFILE_THEME_SAMPLE_W = 48
-_PROFILE_THEME_SAMPLE_H = 27
-_DEFAULT_PROFILE_THEME: dict[str, str] = {
-    "panel_fallback_bg": "rgb(18, 25, 32)",
-    "grad_start": "rgba(38, 62, 82, 0.5)",
-    "grad_end": "rgba(24, 34, 44, 0.5)",
-    "ach_bg": "rgb(26, 40, 52)",
-    "bar_bg": "rgb(20, 31, 41)",
-    "bar_border": "rgb(10, 20, 32)",
-    "fill_top": "rgb(92, 134, 160)",
-    "fill_bot": "rgb(42, 62, 74)",
+_STEAM_LEVEL_COLORS = (
+    "#9b9b9b",
+    "#c02942",
+    "#d95b43",
+    "#fecc23",
+    "#467a3c",
+    "#4e8ddb",
+    "#7652c9",
+    "#c252c9",
+    "#542437",
+    "#997c52",
+)
+# Steam profilev2.css 官方主题色表：
+# (grad_right, grad_left, grad_bg, grad_bg_right, grad_bg_left, showcase_header, showcase_header_left)
+_STEAM_PROFILE_THEMES: dict[str, tuple[str, str, str, str, str, str, str]] = {
+    "DefaultTheme": (
+        "rgba(109, 38, 44, 0.301)",
+        "rgba(50, 255, 193, 0.103)",
+        "rgba(34, 35, 48, 0.93)",
+        "rgba(109, 38, 44, 0)",
+        "rgba(50, 255, 193, 0.103)",
+        "rgba(43, 45, 68, 0.93)",
+        "rgba(115, 173, 184, 0.247)",
+    ),
+    "MidnightTheme": (
+        "rgba(51, 54, 253, 0.233)",
+        "rgba(12, 85, 241, 0.37)",
+        "rgba(10, 14, 32, 0.93)",
+        "rgba(51, 54, 253, 0)",
+        "rgba(12, 85, 241, 0.13)",
+        "rgba(34, 32, 61, 0.93)",
+        "rgba(20, 33, 68, 0.93)",
+    ),
+    "CosmicTheme": (
+        "rgba(248, 70, 180, 0.301)",
+        "rgba(9, 243, 99, 0.247)",
+        "rgba(46, 13, 36, 0.93)",
+        "rgba(70, 227, 248, 0)",
+        "rgba(239, 243, 9, 0.13)",
+        "rgba(57, 24, 61, 0.93)",
+        "rgba(20, 60, 68, 0.93)",
+    ),
+    "SummerTheme": (
+        "rgba(252, 197, 16, 0.301)",
+        "rgba(9, 243, 153, 0.247)",
+        "rgba(51, 27, 16, 0.93)",
+        "rgba(252, 197, 16, 0)",
+        "rgba(48, 243, 9, 0.13)",
+        "rgba(70, 53, 31, 0.93)",
+        "rgba(33, 78, 76, 0.93)",
+    ),
+    "DarkModeTheme": (
+        "rgba(49, 49, 49, 0.233)",
+        "rgba(51, 51, 51, 0.37)",
+        "rgba(24, 24, 24, 0.93)",
+        "rgba(34, 34, 34, 0)",
+        "rgba(32, 32, 32, 0.13)",
+        "rgba(0, 0, 0, 0.5)",
+        "rgba(0, 0, 0, 0.5)",
+    ),
+    "SteelTheme": (
+        "rgba(70, 106, 128, 0.233)",
+        "rgba(86, 120, 134, 0.37)",
+        "rgba(41, 46, 51, 0.93)",
+        "rgba(17, 24, 29, 0)",
+        "rgba(19, 27, 31, 0)",
+        "rgba(55, 62, 76, 0.93)",
+        "rgba(68, 83, 93, 0.93)",
+    ),
+    "PinkTealTheme": (
+        "rgba(139, 29, 68, 1)",
+        "rgba(137, 30, 67, 1)",
+        "rgba(0, 255, 255, 0.15)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(42, 117, 122, 1)",
+        "rgba(42, 117, 122, 1)",
+    ),
+    "MutedRedTheme": (
+        "rgba(142, 40, 40, 0.23)",
+        "rgba(163, 53, 53, 0.37)",
+        "rgba(96, 17, 2, 0.30)",
+        "rgba(253, 51, 51, 0)",
+        "rgba(241, 12, 12, 0.13)",
+        "rgba(49, 9, 9, 0.81)",
+        "rgba(182, 27, 23, 0.35)",
+    ),
+    "SteamGreenTheme": (
+        "rgba(57, 62, 43, 1)",
+        "rgba(71, 78, 52, 1)",
+        "rgba(53, 58, 39, 1)",
+        "rgba(194, 253, 51, 0)",
+        "rgba(206, 241, 12, 0)",
+        "rgba(62, 69, 44, 1)",
+        "rgba(83, 92, 60, 1)",
+    ),
+    "BlueRedTheme": (
+        "rgba(253, 56, 51, 0.23)",
+        "rgba(12, 230, 241, 0.37)",
+        "rgba(10, 25, 32, 0.30)",
+        "rgba(253, 51, 51, 0.15)",
+        "rgba(12, 241, 241, 0.13)",
+        "rgba(64, 23, 23, 0.50)",
+        "rgba(27, 113, 132, 0.93)",
+    ),
+    "GoldBurgundyTheme": (
+        "rgba(253, 219, 51, 0.23)",
+        "rgba(97, 75, 37, 1)",
+        "rgba(39, 27, 16, 0.50)",
+        "rgba(0, 0, 0, 0.35)",
+        "rgba(0, 0, 0, 0.35)",
+        "rgba(53, 28, 22, 0.76)",
+        "rgba(120, 92, 20, 0.69)",
+    ),
+    "VibrantBlueTheme": (
+        "rgba(0, 138, 218, 0.54)",
+        "rgba(47, 137, 188, 1)",
+        "rgba(2, 3, 4, 0.54)",
+        "rgba(253, 51, 51, 0)",
+        "rgba(12, 140, 241, 0.17)",
+        "rgba(19, 57, 95, 1)",
+        "rgba(39, 106, 141, 1)",
+    ),
+    "GoldenProfileDebutTheme": (
+        "rgba(156, 66, 17, 0.18)",
+        "rgba(213, 172, 81, 0.62)",
+        "rgba(61, 47, 20, 0.60)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(243, 200, 9, 0.13)",
+        "rgba(95, 72, 33, 0.82)",
+        "rgba(155, 122, 54, 0.90)",
+    ),
+    "WinterProfile2020Theme": (
+        "rgba(119, 112, 169, 0.53)",
+        "rgba(52, 82, 111, 0.53)",
+        "rgba(52, 82, 111, 0.53)",
+        "rgba(25, 20, 65, 0.333)",
+        "rgba(3, 7, 12, 0.333)",
+        "rgba(7, 129, 127, 1)",
+        "rgba(52, 82, 111, 1)",
+    ),
+    "GoldenWeekProfile2021Theme": (
+        "rgba(56, 155, 176, 0.67)",
+        "rgba(44, 94, 131, 0.67)",
+        "rgba(19, 64, 97, 0.67)",
+        "rgba(56, 155, 176, 0.40)",
+        "rgba(44, 94, 131, 0.20)",
+        "rgba(56, 155, 176, 1)",
+        "rgba(44, 94, 131, 1)",
+    ),
+    "Summer2021Theme": (
+        "rgba(52, 79, 104, 1)",
+        "rgba(238, 59, 87, 0.72)",
+        "rgba(0, 0, 0, 0.80)",
+        "rgba(193, 173, 76, 0.32)",
+        "rgba(46, 110, 162, 0.64)",
+        "rgba(176, 56, 73, 0.63)",
+        "rgba(46, 105, 134, 1)",
+    ),
+    "MutedBlueTheme": (
+        "rgba(115, 125, 150, 1)",
+        "rgba(115, 124, 147, 1)",
+        "rgba(33, 39, 51, 0.55)",
+        "rgba(253, 51, 51, 0)",
+        "rgba(20, 26, 49, 0.13)",
+        "rgba(30, 44, 66, 0.54)",
+        "rgba(69, 79, 108, 0.75)",
+    ),
+    "GoldTheme": (
+        "rgba(197, 164, 79, 0.73)",
+        "rgba(128, 94, 36, 1)",
+        "rgba(116, 93, 44, 0.64)",
+        "rgba(0, 0, 0, 0.35)",
+        "rgba(0, 0, 0, 0.35)",
+        "rgba(185, 145, 76, 0.76)",
+        "rgba(120, 95, 31, 0.69)",
+    ),
+    "BurntOrangeTheme": (
+        "rgba(136, 66, 8, 0.66)",
+        "rgba(251, 250, 251, 0.48)",
+        "rgba(47, 24, 6, 0.65)",
+        "rgba(19, 8, 2, 1)",
+        "rgba(8, 2, 5, 0)",
+        "rgba(48, 12, 5, 0.88)",
+        "rgba(168, 99, 5, 0.67)",
+    ),
+    "FlatGreyTheme": (
+        "rgba(59, 62, 65, 0)",
+        "rgba(59, 62, 65, 0)",
+        "rgba(59, 62, 65, 1)",
+        "rgba(59, 62, 65, 0)",
+        "rgba(59, 62, 65, 0)",
+        "rgba(105, 110, 113, 1)",
+        "rgba(105, 110, 113, 1)",
+    ),
+    "PurpleTheme": (
+        "rgba(60, 44, 76, 1)",
+        "rgba(82, 41, 128, 0.58)",
+        "rgba(32, 2, 67, 0.50)",
+        "rgba(15, 2, 31, 1)",
+        "rgba(21, 3, 41, 1)",
+        "rgba(76, 47, 105, 1)",
+        "rgba(41, 17, 63, 1)",
+    ),
+    "GreenSlimeTheme": (
+        "rgba(254, 249, 156, 0.30)",
+        "rgba(98, 145, 152, 0.34)",
+        "rgba(35, 58, 26, 0.58)",
+        "rgba(0, 0, 0, 1)",
+        "rgba(0, 0, 0, 1)",
+        "rgba(27, 38, 18, 1)",
+        "rgba(113, 141, 46, 1)",
+    ),
+    "GhostTheme": (
+        "rgba(82, 64, 83, 0.52)",
+        "rgba(3, 3, 4, 0.46)",
+        "rgba(93, 123, 137, 0.32)",
+        "rgba(72, 31, 46, 1)",
+        "rgba(0, 0, 0, 1)",
+        "rgba(69, 32, 46, 1)",
+        "rgba(93, 123, 136, 1)",
+    ),
+    "ColorNightmareTheme": (
+        "rgba(58, 183, 180, 0.51)",
+        "rgba(243, 106, 9, 0.25)",
+        "rgba(0, 0, 0, 0.50)",
+        "rgba(0, 0, 0, 1)",
+        "rgba(9, 243, 217, 0.33)",
+        "rgba(57, 144, 152, 0.61)",
+        "rgba(198, 96, 50, 1)",
+    ),
+    "MurugiahTheme": (
+        "rgba(84, 75, 158, 1)",
+        "rgba(84, 75, 158, 1)",
+        "rgba(84, 75, 158, 1)",
+        "rgba(84, 75, 158, 1)",
+        "rgba(84, 75, 158, 1)",
+        "rgba(11, 160, 232, 1)",
+        "rgba(11, 160, 232, 1)",
+    ),
+    "Winter2021Theme": (
+        "rgba(87, 136, 137, 0.14)",
+        "rgba(157, 204, 199, 0.35)",
+        "rgba(22, 77, 81, 0.88)",
+        "rgba(95, 165, 155, 0.15)",
+        "rgba(9, 243, 217, 0.33)",
+        "rgba(184, 99, 69, 1)",
+        "rgba(207, 132, 36, 1)",
+    ),
+    "Lunar2022Theme": (
+        "rgba(232, 63, 12, 0.78)",
+        "rgba(239, 65, 12, 1)",
+        "rgba(58, 44, 122, 0.83)",
+        "rgba(135, 25, 2, 0.65)",
+        "rgba(211, 72, 31, 0.60)",
+        "rgba(86, 62, 173, 1)",
+        "rgba(234, 101, 69, 1)",
+    ),
+    "SteamDeckTheme": (
+        "rgba(0, 0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(149, 1, 169, 0.19)",
+        "rgba(87, 89, 123, 0)",
+    ),
+    "Steam3000Theme": (
+        "rgba(0, 0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "rgba(231, 196, 52, 1)",
+        "rgba(239, 0, 255, 1)",
+    ),
 }
 
 
-def _read_image_size(data: bytes) -> tuple[int, int] | None:
-    """从 PNG / JPEG / WebP 头部解析原始宽高，避免额外引入图像解码库。"""
-    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
-        w, h = struct.unpack(">II", data[16:24])
-        return (w, h) if w > 0 and h > 0 else None
-
-    if len(data) >= 4 and data[:2] == b"\xff\xd8":
-        pos = 2
-        while pos + 4 <= len(data):
-            if data[pos] != 0xFF:
-                break
-            while pos < len(data) and data[pos] == 0xFF:
-                pos += 1
-            if pos >= len(data):
-                break
-            marker = data[pos]
-            pos += 1
-            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
-                continue
-            if pos + 2 > len(data):
-                break
-            seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
-            if seg_len < 2 or pos + seg_len > len(data):
-                break
-            if marker in (
-                0xC0,
-                0xC1,
-                0xC2,
-                0xC3,
-                0xC5,
-                0xC6,
-                0xC7,
-                0xC9,
-                0xCA,
-                0xCB,
-                0xCD,
-                0xCE,
-                0xCF,
-            ):
-                if pos + 7 <= len(data):
-                    h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
-                    return (w, h) if w > 0 and h > 0 else None
-                break
-            pos += seg_len
-        return None
-
-    if len(data) >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        chunk = data[12:16]
-        if chunk == b"VP8X":
-            w = 1 + int.from_bytes(data[24:27], "little")
-            h = 1 + int.from_bytes(data[27:30], "little")
-            return (w, h) if w > 0 and h > 0 else None
-        if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
-            w = struct.unpack("<H", data[26:28])[0] & 0x3FFF
-            h = struct.unpack("<H", data[28:30])[0] & 0x3FFF
-            return (w, h) if w > 0 and h > 0 else None
-        if chunk == b"VP8L":
-            bits = struct.unpack("<I", data[21:25])[0]
-            w = (bits & 0x3FFF) + 1
-            h = ((bits >> 14) & 0x3FFF) + 1
-            return (w, h) if w > 0 and h > 0 else None
-    return None
-
-
-def _derive_profile_theme_from_rgba(
-    rgba: bytes, width: int, height: int
-) -> dict[str, str]:
-    """按旧版 draw.py HSV 规则从采样像素提取个人主页渐变条、成就底栏与进度条主题色。"""
-    expected = width * height * 4
-    if len(rgba) < expected or width <= 0 or height <= 0:
-        return dict(_DEFAULT_PROFILE_THEME)
-
-    hsv_pixels: list[tuple[int, int, int, tuple[int, int, int]]] = []
-    center_r = center_g = center_b = center_count = 0
-    x_start, x_end = width // 4, width - width // 4
-
-    for y in range(height):
-        row_offset = y * width * 4
-        for x in range(width):
-            idx = row_offset + x * 4
-            r, g, b = rgba[idx], rgba[idx + 1], rgba[idx + 2]
-            if x_start <= x < x_end:
-                center_r += r
-                center_g += g
-                center_b += b
-                center_count += 1
-            h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
-            hsv_pixels.append(
-                (round(h * 255), round(s * 255), round(v * 255), (r, g, b))
-            )
-
-    if not hsv_pixels:
-        return dict(_DEFAULT_PROFILE_THEME)
-
-    threshold = 100
-    vivid = [p for p in hsv_pixels if p[1] > threshold]
-    while len(vivid) < 10 and threshold > 0:
-        threshold = max(0, threshold - 10)
-        vivid = [p for p in hsv_pixels if p[1] > threshold]
-    if not vivid:
-        vivid = hsv_pixels
-
-    brightest = max(vivid, key=lambda p: p[2])
-    darkest = min(vivid, key=lambda p: p[2])
-    if abs(brightest[0] - darkest[0]) < 30:
-        others = [p for p in vivid if p[0] != brightest[0]]
-        if others:
-            darkest = min(others, key=lambda p: p[2])
-
-    b_rgb = tuple(max(0, c - 30) for c in brightest[3])
-    d_rgb = tuple(min(255, c + 30) for c in darkest[3])
-
-    ah, as_, av = colorsys.rgb_to_hsv(
-        b_rgb[0] / 255.0, b_rgb[1] / 255.0, b_rgb[2] / 255.0
-    )
-    # 极暗点阵背景（如 bg_dots.png）降采样后亮度偏低，保持原色相并略提下限确保进度条与底栏清晰可见。
-    if av < 0.32:
-        av = 0.32
-        b_rgb = tuple(round(c * 255) for c in colorsys.hsv_to_rgb(ah, as_, av))
-    ach_rgb = tuple(
-        round(c * 255) for c in colorsys.hsv_to_rgb(ah, as_ * 0.85, av * 0.6)
-    )
-
-    ph, ps, pv = colorsys.rgb_to_hsv(
-        ach_rgb[0] / 255.0, ach_rgb[1] / 255.0, ach_rgb[2] / 255.0
-    )
-    bar_bg = tuple(round(c * 255) for c in colorsys.hsv_to_rgb(ph, ps, pv * 0.8))
-    bar_border = tuple(max(0, c - 20) for c in ach_rgb)
-    fill_top = tuple(
-        min(255, round(c * 255))
-        for c in colorsys.hsv_to_rgb(ph, ps / 2, min(1.0, pv * 2.5))
-    )
-    fill_bot = tuple(
-        min(255, round(c * 255)) for c in colorsys.hsv_to_rgb(ph, ps / 2, pv)
-    )
-
-    if center_count > 0:
-        panel_bg = (
-            round(center_r / center_count * 0.7),
-            round(center_g / center_count * 0.7),
-            round(center_b / center_count * 0.7),
-        )
-    else:
-        panel_bg = (18, 25, 32)
-
+def _resolve_profile_theme(theme_id: str) -> dict[str, str]:
+    """将 Steam 官方主题名解析为个人主页渲染配色；未知主题回退 DefaultTheme。"""
+    key = theme_id if theme_id in _STEAM_PROFILE_THEMES else "DefaultTheme"
+    (
+        grad_right,
+        grad_left,
+        grad_bg,
+        grad_bg_right,
+        grad_bg_left,
+        showcase_header,
+        showcase_header_left,
+    ) = _STEAM_PROFILE_THEMES[key]
+    is_default = key == "DefaultTheme"
+    stats_bg = "rgba(10, 14, 24, 0.72)" if grad_bg.endswith(", 0)") else grad_bg
     return {
-        "panel_fallback_bg": f"rgb({panel_bg[0]}, {panel_bg[1]}, {panel_bg[2]})",
-        "grad_start": f"rgba({b_rgb[0]}, {b_rgb[1]}, {b_rgb[2]}, 0.5)",
-        "grad_end": f"rgba({d_rgb[0]}, {d_rgb[1]}, {d_rgb[2]}, 0.5)",
-        "ach_bg": f"rgb({ach_rgb[0]}, {ach_rgb[1]}, {ach_rgb[2]})",
-        "bar_bg": f"rgb({bar_bg[0]}, {bar_bg[1]}, {bar_bg[2]})",
-        "bar_border": f"rgb({bar_border[0]}, {bar_border[1]}, {bar_border[2]})",
-        "fill_top": f"rgb({fill_top[0]}, {fill_top[1]}, {fill_top[2]})",
-        "fill_bot": f"rgb({fill_bot[0]}, {fill_bot[1]}, {fill_bot[2]})",
+        "grad_right": grad_right,
+        "grad_left": grad_left,
+        "grad_bg": grad_bg,
+        "grad_bg_right": grad_bg_right,
+        "grad_bg_left": grad_bg_left,
+        "showcase_header": showcase_header,
+        "showcase_header_left": showcase_header_left,
+        "stats_bg": stats_bg,
+        "bar_base": "rgba(26, 159, 255, 0.83)"
+        if is_default
+        else "rgba(26, 159, 255, 0.52)",
+        "ribbon_opacity": "1.0" if is_default else "0.80",
     }
+
+
+def _level_ring_color(level: int) -> str:
+    """按 Steam 官方十位数规则返回等级圆环边框颜色。"""
+    return _STEAM_LEVEL_COLORS[(max(0, level) % 100) // 10]
 
 
 def format_wall_playtime(minutes: int) -> str:
@@ -417,12 +559,11 @@ def build_price_chart_svg(
     )
     if reg is not None and reg > 0:
         legend_parts.append(f"原价 {_format_yuan_compact(reg)}")
-    hist_low = (
-        min(history.lowest_price, low_price)
-        if history.lowest_price is not None
-        else low_price
-    )
-    legend_parts.append(f"史低 {_format_yuan_compact(hist_low)}")
+    if history.lowest_price is not None:
+        hist_low = min(history.lowest_price, low_price)
+        legend_parts.append(f"史低 {_format_yuan_compact(hist_low)}")
+    else:
+        legend_parts.append(f"近1年低 {_format_yuan_compact(low_price)}")
     return svg.encode("utf-8"), x_labels, " · ".join(legend_parts)
 
 
@@ -554,35 +695,6 @@ class SteamCardRenderer:
             )
             for name in _STATIC_ICON_NAMES
         ]
-        self._default_bg_bytes = (ICONS_DIR / "bg_dots.png").read_bytes()
-        self._default_bg_theme: dict[str, str] | None = None
-
-    def _extract_profile_theme_sync(self, bg_bytes: bytes | None) -> dict[str, str]:
-        """用 takumi-py 将背景图降采样为极小原始 RGBA 缓冲并提取主题色。"""
-        if bg_bytes is None:
-            if self._default_bg_theme is None:
-                self._default_bg_theme = self._extract_profile_theme_sync(
-                    self._default_bg_bytes
-                )
-            return self._default_bg_theme
-
-        try:
-            rgba = self._renderer.render_html(
-                f'<img src="img://bg-sample" style="width:{_PROFILE_THEME_SAMPLE_W}px;'
-                f'height:{_PROFILE_THEME_SAMPLE_H}px;object-fit:cover;display:block;"/>',
-                width=_PROFILE_THEME_SAMPLE_W,
-                height=_PROFILE_THEME_SAMPLE_H,
-                format="raw",
-                images=[
-                    ImageResource(src="img://bg-sample", data=bg_bytes, cache="none")
-                ],
-            )
-        except Exception as exc:
-            logger.debug(f"采样个人主页背景主题色失败，回退默认色板: {exc!r}")
-            return dict(_DEFAULT_PROFILE_THEME)
-        return _derive_profile_theme_from_rgba(
-            rgba, _PROFILE_THEME_SAMPLE_W, _PROFILE_THEME_SAMPLE_H
-        )
 
     def _render_sync(
         self,
@@ -612,6 +724,8 @@ class SteamCardRenderer:
         parent_avatar: bytes,
         parent_name: str,
         friends: Sequence[FriendStatusItem],
+        *,
+        collapse_non_gaming: bool = False,
     ) -> bytes:
         """渲染群/频道 Steam 好友状态总览卡片并返回 PNG 字节。"""
         dynamic_images: list[ImageResource] = [
@@ -623,7 +737,7 @@ class SteamCardRenderer:
         offline_items: list[FriendStatusItem] = []
 
         for item in friends:
-            if item.game_name is not None and item.status not in {"在线", "离开"}:
+            if item.game_name is not None:
                 gaming_items.append(item)
             elif item.personastate != 0:
                 online_items.append(item)
@@ -633,10 +747,11 @@ class SteamCardRenderer:
         gaming_items.sort(
             key=lambda x: ((x.game_name or "").casefold(), x.name.casefold())
         )
-        # 与旧版 draw_friends_status 一致：在线组按 1, 2, 4, 5, 6, 3（离开排末尾）排序
+        # 贴近 Steam 客户端：在线组内活跃状态排前，离开（3）与打盹（4）排在末尾
         online_items.sort(
             key=lambda x: (
-                7 if x.personastate == 3 else x.personastate,
+                1 if x.personastate in (3, 4) else 0,
+                x.personastate,
                 x.name.casefold(),
             )
         )
@@ -648,10 +763,13 @@ class SteamCardRenderer:
             rows: list[dict[str, Any]] = []
             for item in items:
                 idx = len(dynamic_images)
-                avatar_src = f"img://avatar-{idx}"
-                dynamic_images.append(
-                    ImageResource(src=avatar_src, data=item.avatar, cache="none")
-                )
+                if item.avatar:
+                    avatar_src = f"img://avatar-{idx}"
+                    dynamic_images.append(
+                        ImageResource(src=avatar_src, data=item.avatar, cache="none")
+                    )
+                else:
+                    avatar_src = "asset://unknown_avatar.jpg"
 
                 frame_src: str | None = None
                 if item.avatar_frame is not None:
@@ -671,7 +789,9 @@ class SteamCardRenderer:
                         )
                     )
 
+                is_away_state = item.personastate in (3, 4)
                 badge_src: str | None = None
+                badge_away = False
                 if item.personastate == 2:
                     badge_src = "asset://busy.png"
                 elif item.personastate == 4:
@@ -680,41 +800,63 @@ class SteamCardRenderer:
                         if gaming_layout
                         else "asset://zzz_online.png"
                     )
+                    badge_away = not gaming_layout
 
                 if gaming_layout:
                     style, detail_text = "gaming", item.game_name or item.status
-                elif item.personastate == 3:
+                elif is_away_state:
                     style, detail_text = "away", item.status
                 elif item.personastate != 0:
                     style, detail_text = "online", item.status
                 else:
                     style, detail_text = "offline", item.status
 
+                accent_bar_class = None if style == "offline" else f"accent-bar-{style}"
+                accent_bar_dashed = accent_bar_class is not None and is_away_state
+                rich_presence = (
+                    cleaned
+                    if gaming_layout
+                    and item.rich_presence
+                    and (cleaned := " ".join(item.rich_presence.split()))
+                    else None
+                )
+
                 rows.append(
                     {
                         "gaming_layout": gaming_layout,
+                        "has_rich_presence": rich_presence is not None,
                         "avatar_src": avatar_src,
                         "avatar_frame_src": frame_src,
                         "game_icon_src": game_icon_src,
                         "badge_src": badge_src,
+                        "badge_away": badge_away,
+                        "accent_bar_class": accent_bar_class,
+                        "accent_bar_dashed": accent_bar_dashed,
                         "name_class": f"name-{style}",
                         "detail_class": f"detail-{style}",
                         "display_name": item.name,
                         "detail_text": detail_text,
+                        "rich_presence": rich_presence,
                     }
                 )
             return rows
 
         sections = [
             {
+                "kind": kind,
                 "title": title,
                 "count_text": None if gaming_layout else f"({len(items)})",
-                "rows": build_rows(items, gaming_layout=gaming_layout),
+                "collapsed": collapse_non_gaming and not gaming_layout,
+                "rows": (
+                    []
+                    if collapse_non_gaming and not gaming_layout
+                    else build_rows(items, gaming_layout=gaming_layout)
+                ),
             }
-            for title, items, gaming_layout in (
-                ("游戏中", gaming_items, True),
-                ("在线好友", online_items, False),
-                ("离线", offline_items, False),
+            for kind, title, items, gaming_layout in (
+                ("gaming", "游戏中", gaming_items, True),
+                ("online", "在线好友", online_items, False),
+                ("offline", "离线", offline_items, False),
             )
             if items
         ]
@@ -831,13 +973,17 @@ class SteamCardRenderer:
             dynamic_images=dynamic_images,
         )
 
-    async def render_player_profile(
-        self, profile: PlayerProfile, friend_code: str
-    ) -> bytes:
-        """按旧版 Steam 宽屏个人主页风格渲染卡片并返回 PNG 字节（无背景时使用 bg_dots.png）。"""
-        dynamic_images: list[ImageResource] = [
-            ImageResource(src="img://profile-avatar", data=profile.avatar, cache="none")
-        ]
+    async def render_player_profile(self, profile: PlayerProfile) -> bytes:
+        """按 Steam 官方主页双栏样式（profilev2.css）渲染个人主页卡片并返回 PNG 字节。"""
+        dynamic_images: list[ImageResource] = []
+        if profile.avatar:
+            avatar_src = "img://profile-avatar"
+            dynamic_images.append(
+                ImageResource(src=avatar_src, data=profile.avatar, cache="none")
+            )
+        else:
+            avatar_src = "asset://unknown_avatar.jpg"
+
         avatar_frame_src: str | None = None
         if profile.avatar_frame is not None:
             avatar_frame_src = "img://profile-avatar-frame"
@@ -847,24 +993,68 @@ class SteamCardRenderer:
                 )
             )
 
+        has_bg = profile.background is not None
         if profile.background is not None:
             background_src = "img://profile-bg"
             dynamic_images.append(
                 ImageResource(src=background_src, data=profile.background, cache="none")
             )
-            bg_size = _read_image_size(profile.background)
         else:
             background_src = "asset://bg_dots.png"
-            bg_size = _read_image_size(self._default_bg_bytes)
 
-        if bg_size is not None and bg_size[0] > 0:
-            scaled_h = round(bg_size[1] * PROFILE_CARD_WIDTH / bg_size[0])
-            min_height = min(1280, max(960, scaled_h))
-        else:
-            min_height = PROFILE_MIN_HEIGHT_DEFAULT
+        flag_src: str | None = None
+        if profile.flag_image is not None:
+            flag_src = "img://profile-flag"
+            dynamic_images.append(
+                ImageResource(src=flag_src, data=profile.flag_image, cache="none")
+            )
+
+        fav_badge_ctx: dict[str, str] | None = None
+        if profile.favorite_badge is not None:
+            fav_src = "img://profile-fav-badge"
+            dynamic_images.append(
+                ImageResource(
+                    src=fav_src, data=profile.favorite_badge.icon, cache="none"
+                )
+            )
+            fav_badge_ctx = {
+                "icon_src": fav_src,
+                "name": profile.favorite_badge.name,
+                "xp": profile.favorite_badge.xp,
+            }
+
+        award_srcs: list[str] = []
+        for idx, data in enumerate(profile.award_icons[:4]):
+            src = f"img://profile-award-{idx}"
+            dynamic_images.append(ImageResource(src=src, data=data, cache="none"))
+            award_srcs.append(src)
+
+        badge_srcs: list[str] = []
+        for idx, data in enumerate(profile.badge_icons[:4]):
+            src = f"img://profile-badge-{idx}"
+            dynamic_images.append(ImageResource(src=src, data=data, cache="none"))
+            badge_srcs.append(src)
+
+        primary_group_ctx: dict[str, str | None] | None = None
+        if profile.primary_group is not None:
+            group_avatar_src: str | None = None
+            if profile.primary_group.avatar is not None:
+                group_avatar_src = "img://profile-group-avatar"
+                dynamic_images.append(
+                    ImageResource(
+                        src=group_avatar_src,
+                        data=profile.primary_group.avatar,
+                        cache="none",
+                    )
+                )
+            primary_group_ctx = {
+                "name": profile.primary_group.name,
+                "member_count": profile.primary_group.member_count,
+                "avatar_src": group_avatar_src,
+            }
 
         games: list[dict[str, Any]] = []
-        for g_idx, game in enumerate(profile.games):
+        for g_idx, game in enumerate(profile.games[:3]):
             header_src = f"img://header-{g_idx}"
             dynamic_images.append(
                 ImageResource(src=header_src, data=game.game_image, cache="none")
@@ -883,11 +1073,11 @@ class SteamCardRenderer:
             total = game.total_achievements
             if completed is not None and total is not None and total > 0:
                 has_achievements = True
-                percent = min(100, round(completed * 100 / total))
+                percent = min(100.0, round(completed * 100.0 / total, 1))
                 overflow_count = max(0, completed - len(ach_srcs)) if ach_srcs else 0
             else:
                 has_achievements = False
-                percent = 0
+                percent = 0.0
                 overflow_count = 0
             games.append(
                 {
@@ -899,34 +1089,67 @@ class SteamCardRenderer:
                     "completed": completed or 0,
                     "total": total or 0,
                     "percent": percent,
+                    "rare_text": game.rare_achievements_text,
+                    "is_perfect": game.is_perfect,
                     "overflow_count": overflow_count,
                     "achievement_srcs": ach_srcs,
                 }
             )
 
-        def _render_with_theme() -> bytes:
-            theme = self._extract_profile_theme_sync(profile.background)
-            context = {
-                "background_src": background_src,
-                "min_height": min_height,
-                "theme": theme,
-                "avatar_src": "img://profile-avatar",
-                "avatar_frame_src": avatar_frame_src,
-                "player_name": profile.player_name,
-                "friend_code": friend_code,
-                "description": profile.description,
-                "recent_2_week_play_time": profile.recent_2_week_play_time,
-                "games": games,
-            }
-            return self._render_sync(
-                "player_status.html",
-                context,
-                width=PROFILE_CARD_WIDTH,
-                dynamic_images=dynamic_images,
-                device_pixel_ratio=1.5,
-            )
+        theme = _resolve_profile_theme(profile.theme_id)
+        if profile.status_kind == "in-game":
+            status_cls = "status-ingame"
+            avatar_border_bg = "linear-gradient(to bottom, #8ebe56 5%, #658d39 95%)"
+        elif profile.status_kind == "online":
+            status_cls = "status-online"
+            avatar_border_bg = "linear-gradient(to bottom, #53a4c4 5%, #458097 95%)"
+        else:
+            status_cls = "status-offline"
+            avatar_border_bg = "linear-gradient(to bottom, #6a6a6a 5%, #555555 95%)"
 
-        return await asyncio.to_thread(_render_with_theme)
+        context = {
+            "has_bg": has_bg,
+            "background_src": background_src,
+            "theme": theme,
+            "avatar_src": avatar_src,
+            "avatar_frame_src": avatar_frame_src,
+            "avatar_border_bg": avatar_border_bg,
+            "player_name": profile.player_name,
+            "location": profile.location,
+            "flag_src": flag_src,
+            "description": profile.description,
+            "level": profile.level,
+            "level_ring_color": (
+                _level_ring_color(profile.level)
+                if profile.level is not None
+                else "#9b9b9b"
+            ),
+            "favorite_badge": fav_badge_ctx,
+            "status_cls": status_cls,
+            "status_text": profile.status_text,
+            "status_game_name": profile.status_game_name,
+            "awards_count": profile.awards_count,
+            "award_srcs": award_srcs,
+            "badges_count": profile.badges_count,
+            "badge_srcs": badge_srcs,
+            "count_links": [
+                {"label": item.label, "count": item.count}
+                for item in profile.count_links
+            ],
+            "groups_count": profile.groups_count,
+            "primary_group": primary_group_ctx,
+            "recent_2_week_play_time": profile.recent_2_week_play_time,
+            "games": games,
+            "is_private": profile.is_private,
+        }
+        return await asyncio.to_thread(
+            self._render_sync,
+            "player_status.html",
+            context,
+            width=PROFILE_CARD_WIDTH,
+            dynamic_images=dynamic_images,
+            device_pixel_ratio=1.5,
+        )
 
     async def render_playtime_wall(self, wall: PlaytimeWallData) -> bytes:
         """渲染小黑盒风竖版 Steam 游玩时长拼图墙并返回 PNG 字节。"""
@@ -1217,7 +1440,11 @@ class SteamCardRenderer:
             "developer": detail.developer,
             "release_date": detail.release_date,
             "supports_schinese": detail.supports_schinese,
-            "cn_label": "支持简中" if detail.supports_schinese else "无简中",
+            "cn_label": (
+                None
+                if detail.supports_schinese is None
+                else ("支持简中" if detail.supports_schinese else "无简中")
+            ),
             "features": list(detail.features),
             "genres": list(detail.genres),
             "metrics": metrics,

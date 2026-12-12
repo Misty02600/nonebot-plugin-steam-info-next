@@ -89,12 +89,17 @@ async def broadcast_steam_info(
             parent_name, avatar_url = await resolve_scene_display(bot, scene)
             friends, parent_avatar = await asyncio.gather(
                 build_friend_status_items(
-                    [item.summary for item in new_players], client
+                    [item.summary for item in filtered_new],
+                    client,
+                    gaming_only_assets=True,
                 ),
                 client.fetch_scene_avatar(scene.encode(), avatar_url),
             )
             image_bytes = await get_renderer().render_friends_status(
-                parent_avatar, parent_name, friends
+                parent_avatar,
+                parent_name,
+                friends,
+                collapse_non_gaming=True,
             )
         except Exception as exc:
             logger.warning(
@@ -203,20 +208,22 @@ async def run_cycle() -> None:
     # 传入 active_ids，保留本次未返回玩家的原有计时快照，避免分批失败误判离线。
     steam_state.update(summaries, active_ids=active_ids)
 
-    online_bots = list(nonebot.get_bots().values())
     availability = get_availability()
     for index, item in enumerate(selected):
         scene = item.scene
-        delivery = availability.resolve_delivery(scene, online_bots)
+        delivery = availability.resolve_delivery(scene, nonebot.get_bots().values())
+        current_steam_ids = scene_store.get_all_steam_ids(scene)
         if (
             delivery is None
             or not scene_store.is_enabled(scene, "play")
+            or not current_steam_ids
             or delivery[0].adapter.get_name() != item.adapter_name
         ):
             baselines.pop(scene, None)
             continue
 
-        fresh_ids = returned_ids.intersection(item.steam_ids)
+        active_scene_ids = set(current_steam_ids)
+        fresh_ids = returned_ids.intersection(item.steam_ids, active_scene_ids)
         if not fresh_ids:
             continue
 
@@ -225,7 +232,7 @@ async def run_cycle() -> None:
         merged = {
             player.summary.steam_id: player
             for player in (previous.players if previous else [])
-            if player.summary.steam_id in item.steam_ids
+            if player.summary.steam_id in active_scene_ids
         }
         merged.update({player.summary.steam_id: player for player in fresh})
         current = list(merged.values())
@@ -235,9 +242,14 @@ async def run_cycle() -> None:
             continue
 
         bot, target = delivery
+        previous_active = [
+            player
+            for player in previous.players
+            if player.summary.steam_id in active_scene_ids
+        ]
         try:
             sent = await broadcast_steam_info(
-                scene, previous.players, current, bot=bot, target=target
+                scene, previous_active, current, bot=bot, target=target
             )
         except Exception as exc:
             logger.exception(f"处理场景 {scene.encode()} Steam 播报失败: {exc!r}")
@@ -251,29 +263,6 @@ async def initialize_bot(bot: Bot) -> None:
     """Bot 连接时初始化本平台场景名单，后续由定时轮询静默建立基线。"""
     async with cycle_lock:
         await get_availability().initialize(bot)
-
-
-async def disconnect_bot(bot: Bot) -> None:
-    """Bot 断线时清理该平台场景基线，并裁剪不再由其他在线平台跟踪的玩家状态。"""
-    async with cycle_lock:
-        adapter_name = bot.adapter.get_name()
-        for scene, baseline in list(baselines.items()):
-            if baseline.adapter_name == adapter_name:
-                baselines.pop(scene)
-        remaining_bots = [
-            online
-            for online in nonebot.get_bots().values()
-            if online.adapter.get_name() != adapter_name
-        ]
-        scene_store = get_store()
-        availability = get_availability()
-        active_ids = {
-            steam_id
-            for scene in scene_store.get_enabled_scenes("play")
-            if availability.resolve_delivery(scene, remaining_bots) is not None
-            for steam_id in scene_store.get_all_steam_ids(scene)
-        }
-        get_steam_state().prune(active_ids)
 
 
 async def fetch_and_broadcast_steam_info() -> None:
@@ -320,39 +309,44 @@ async def run_owned_games_cycle() -> None:
     )
 
     raw_additions: dict[str, list[OwnedGame]] = {}
-    dirty = False
-    for steam_id, current_games in zip(unique_ids, results, strict=True):
-        if isinstance(current_games, asyncio.CancelledError):
-            raise current_games
-        if isinstance(current_games, SteamAPIUnavailable):
-            logger.debug(
-                f"轮询 Steam 账号 {steam_id} 游戏库失败，跳过本轮: {current_games}"
-            )
-            continue
-        if isinstance(current_games, BaseException):
-            logger.warning(
-                f"轮询 Steam 账号 {steam_id} 游戏库异常，跳过本轮: {current_games!r}"
-            )
-            continue
-        if current_games is None:
-            continue
-        current_ids = [game.app_id for game in current_games]
-        if not owned_store.has_baseline(steam_id):
-            owned_store.merge_baseline(steam_id, current_ids)
-            dirty = True
-            logger.info(
-                f"首次建立 Steam 账号 {steam_id} 游戏库基线，共 {len(current_games)} 款游戏"
-            )
-            continue
+    try:
+        with owned_store.transaction():
+            for steam_id, current_games in zip(unique_ids, results, strict=True):
+                if isinstance(current_games, asyncio.CancelledError):
+                    raise current_games
+                if isinstance(current_games, SteamAPIUnavailable):
+                    logger.debug(
+                        f"轮询 Steam 账号 {steam_id} 游戏库失败，跳过本轮: {current_games}"
+                    )
+                    continue
+                if isinstance(current_games, BaseException):
+                    logger.warning(
+                        f"轮询 Steam 账号 {steam_id} 游戏库异常，跳过本轮: {current_games!r}"
+                    )
+                    continue
+                if current_games is None:
+                    continue
+                # 轮询期间已被全部解绑的账号不再写入或复活孤立基线。
+                if not scene_store.has_steam_id_anywhere(steam_id):
+                    continue
+                current_ids = [game.app_id for game in current_games]
+                if not owned_store.has_baseline(steam_id):
+                    owned_store.merge_baseline(steam_id, current_ids)
+                    logger.info(
+                        f"首次建立 Steam 账号 {steam_id} 游戏库基线，共 {len(current_games)} 款游戏"
+                    )
+                    continue
 
-        added = diff_new_owned_games(owned_store.get_known_ids(steam_id), current_games)
-        if owned_store.merge_baseline(steam_id, current_ids):
-            dirty = True
-        if added:
-            raw_additions[steam_id] = added
+                added = diff_new_owned_games(
+                    owned_store.get_known_ids(steam_id), current_games
+                )
+                owned_store.merge_baseline(steam_id, current_ids)
+                if added:
+                    raw_additions[steam_id] = added
+    except OSError as exc:
+        logger.warning(f"保存 Steam 已拥有游戏基线失败，跳过本轮入库播报: {exc!r}")
+        return
 
-    if dirty:
-        owned_store.save()
     if not raw_additions:
         return
 
@@ -380,7 +374,7 @@ async def run_owned_games_cycle() -> None:
     if not filtered_additions:
         return
 
-    # 优先复用 60 秒轮询内存里的玩家摘要，缺失时批量补查一次 GetPlayerSummaries。
+    # 优先复用游玩状态轮询内存里的玩家摘要，缺失时批量补查一次 GetPlayerSummaries。
     summary_by_id: dict[str, PlayerSummary] = {
         tracked.summary.steam_id: tracked.summary
         for tracked in get_steam_state().get_players(list(filtered_additions))
@@ -391,9 +385,17 @@ async def run_owned_games_cycle() -> None:
             summary_by_id[player.steam_id] = player
 
     renderer = get_renderer()
-    for index, (scene, steam_ids, bot, target) in enumerate(selected):
+    for index, (scene, _steam_ids, _bot, _target) in enumerate(selected):
+        if not scene_store.is_enabled(scene, "library"):
+            continue
+        delivery = availability.resolve_delivery(scene, nonebot.get_bots().values())
+        if delivery is None:
+            continue
+        bot, target = delivery
+        current_steam_ids = scene_store.get_all_steam_ids(scene)
+
         scene_additions: list[tuple[PlayerSummary, list[OwnedGame]]] = []
-        for steam_id in steam_ids:
+        for steam_id in current_steam_ids:
             games = filtered_additions.get(steam_id)
             if not games:
                 continue
@@ -426,6 +428,10 @@ async def run_owned_games_cycle() -> None:
         else:
             uni_msg = UniMessage([Image(raw=image_bytes)])
 
+        # 渲染期间若关闭入库播报，取消投递过期消息。
+        if not scene_store.is_enabled(scene, "library"):
+            continue
+
         try:
             await uni_msg.send(target=target, bot=bot)
         except (ActionFailed, SerializeFailed) as exc:
@@ -445,7 +451,6 @@ async def run_owned_games_cycle() -> None:
 
 driver = nonebot.get_driver()
 driver.on_bot_connect(initialize_bot)
-driver.on_bot_disconnect(disconnect_bot)
 driver.on_shutdown(close_resources)
 
 

@@ -237,6 +237,7 @@ async def test_get_player_profile_unescapes_html_entities(
     client = SteamAPIClient(api_keys=["k1"])
     try:
         profile = await client.get_player_profile("76561198000000001")
+        assert profile is not None
         assert profile.player_name == "Tom & Jerry's <Crew>"
         assert profile.description == "Hi & \"quoted\"\n<tag> 'ok'"
     finally:
@@ -701,7 +702,7 @@ async def test_fetch_game_portrait_fallback_chain_and_perfect_games_batching(
         assert await client.fetch_game_portrait("888") is None
         assert not (tmp_path / "game_portrait_888_none").exists()
 
-        # 2. 全成就分批查询（27 款分为 25 + 2）、局部失败优雅降级且不污染缓存
+        # 2. 全成就分批查询（29 款分为 25 + 4）、局部失败优雅降级且不污染缓存
         ids = ["730", "100", "200", *[str(i) for i in range(1, 27)]]
         fail_second_batch = True
         first_perfect = await client.get_perfect_game_ids("76561198000000001", ids)
@@ -1281,10 +1282,15 @@ async def test_disk_cache_hardening_invalid_payloads_query_urls_and_prune(
         assert await client.fetch_avatar(html_player) == client._default_avatar
         assert not (tmp_path / "avatar_76561198000000002_def.img").exists()
 
-        # 3. 含 ?t=... 查询参数的主页背景/头像在 Windows 上安全缓存
+        # 3. 个人主页含 ?t=... 查询参数的背景/头像直接内存拉取，不写盘缓存
         profile = await client.get_player_profile("76561198000000001")
+        assert profile is not None
         assert profile.background == b"bg-ok"
         assert profile.avatar == b"av-ok"
+        assert not any(
+            name.startswith(("background_", "profile_avatar_", "profile_frame_"))
+            for name in os.listdir(tmp_path)
+        )
 
         # 4. 写盘抛 OSError 时不丢弃已下载图片、不向上抛异常
         def fail_write(_path: Path, _data: bytes) -> None:
@@ -1353,20 +1359,73 @@ async def test_get_player_profile_supports_animated_bg_frame_and_achievement_for
     <html><head>
       <title>Steam 社区 :: Misty</title>
       <link rel="image_src" href="https://cdn.example.com/avatar.jpg" />
-    </head><body>
+    </head><body class="flat_page profile_page has_profile_background MidnightTheme">
       <div class="profile_animated_background">
         <video playsinline autoplay muted loop poster="https://cdn.example.com/poster.jpg">
           <source src="https://cdn.example.com/bg.webm" type="video/webm" />
         </video>
       </div>
-      <div class="profile_avatar_frame">
-        <picture>
-          <source media="(prefers-reduced-motion: reduce)" srcset="https://cdn.example.com/frame_static.png" />
-          <source srcset="https://cdn.example.com/frame_anim.png" />
-          <img src="https://cdn.example.com/frame_anim.png" />
-        </picture>
+      <div class="profile_header">
+        <div class="profile_avatar_frame">
+          <picture>
+            <source media="(prefers-reduced-motion: reduce)" srcset="https://cdn.example.com/frame_static.png" />
+            <source srcset="https://cdn.example.com/frame_anim.png" />
+            <img src="https://cdn.example.com/frame_anim.png" />
+          </picture>
+        </div>
+        <span class="actual_persona_name">Misty</span>
+        <div class="header_real_name">
+          <bdi></bdi>
+          <div class="header_location">
+            <img class="profile_flag" src="https://cdn.example.com/cn.gif" />
+            Chengdu, Sichuan, China
+          </div>
+        </div>
+        <div class="profile_summary">愿寂夜与暗影永存</div>
+        <div class="persona_level">
+          <div class="friendPlayerLevel lvl_30"><span class="friendPlayerLevelNum">30</span></div> 级
+        </div>
+        <div class="profile_header_badge">
+          <a class="favorite_badge" href="#">
+            <img src="https://cdn.example.com/fav_badge.png" />
+            <div class="name">RABI-RIBI!</div>
+            <div class="xp">500 点经验值</div>
+          </a>
+        </div>
       </div>
-      <div class="profile_summary">愿寂夜与暗影永存</div>
+      <div class="profile_rightcol">
+        <div class="profile_in_game persona online">
+          <div class="profile_in_game_header">当前在线</div>
+        </div>
+        <div class="profile_awards">
+          <span class="profile_count_link_total">2</span>
+          <img src="https://cdn.example.com/award1.png" />
+          <img src="https://cdn.example.com/award2.png" />
+        </div>
+        <div class="profile_badges">
+          <span class="profile_count_link_total">48</span>
+          <div class="profile_badges_badge"><img src="https://cdn.example.com/b1.png" /></div>
+          <div class="profile_badges_badge"><img src="https://cdn.example.com/b2.png" /></div>
+        </div>
+        <div class="profile_item_links">
+          <div class="profile_count_link">
+            <span class="count_link_label">游戏</span>
+            <span class="profile_count_link_total">164</span>
+          </div>
+          <div class="profile_count_link">
+            <span class="count_link_label">库存</span>
+            <span class="profile_count_link_total">&nbsp;</span>
+          </div>
+        </div>
+        <div class="profile_group_links">
+          <span class="profile_count_link_total">1</span>
+          <div class="profile_primary_group">
+            <div class="profile_group_avatar"><img src="https://cdn.example.com/group.jpg" /></div>
+            <a class="whiteLink" href="#">Archi's SC Farm</a>
+            <div class="profile_group_membercount">5,420,257 名成员</div>
+          </div>
+        </div>
+      </div>
       <div class="recentgame_quicklinks recentgame_recentplaytime">
         <div>37.2 小时（过去 2 周）</div>
       </div>
@@ -1374,6 +1433,7 @@ async def test_get_player_profile_supports_animated_bg_frame_and_achievement_for
         <div class="game_name">Dead Cells</div>
         <img class="game_capsule" src="https://cdn.example.com/apps/588650/capsule.jpg" />
         <div class="game_info_details">总时数 599 小时 最后运行日期：12 月 10 日</div>
+        <span class="showcase_completion_ribbon_group base"></span>
         <span class="game_info_achievement_summary">
           <a class="whiteLink" href="#">121 项成就中的 121 项</a>
           <span class="num_rare">45 项为稀有</span>
@@ -1401,9 +1461,18 @@ async def test_get_player_profile_supports_animated_bg_frame_and_achievement_for
     </body></html>
     """
     static_html = """
-    <html><head><title>Steam 社区 :: Bob</title></head><body>
+    <html><head><title>Steam 社区 :: Bob</title></head><body class="DefaultTheme">
       <div class="profile_background_image_content" style="background-image: url( 'https://cdn.example.com/static_bg.jpg' );"></div>
       <div class="profile_avatar_frame"><img src="https://cdn.example.com/frame_img_only.png" /></div>
+      <div class="profile_in_game persona in-game">
+        <div class="profile_in_game_header">当前游戏中</div>
+        <div class="profile_in_game_name">Celeste</div>
+      </div>
+    </body></html>
+    """
+    error_html = """
+    <html><head><title>Steam 社区 :: 错误</title></head><body>
+      <div class="error_ctn"><h3>找不到指定的个人资料。</h3></div>
     </body></html>
     """
 
@@ -1416,6 +1485,10 @@ async def test_get_player_profile_supports_animated_bg_frame_and_achievement_for
             return httpx.Response(200, text=animated_html)
         if url.endswith("/profiles/76561198000000002"):
             return httpx.Response(200, text=static_html)
+        if url.endswith("/profiles/76561198000000404"):
+            return httpx.Response(200, text=error_html)
+        if url.endswith("/profiles/76561198000000500"):
+            return httpx.Response(500, text="server error")
         if url.endswith("poster.jpg"):
             return httpx.Response(200, content=b"animated-poster-bytes")
         if url.endswith("static_bg.jpg"):
@@ -1426,6 +1499,16 @@ async def test_get_player_profile_supports_animated_bg_frame_and_achievement_for
             return httpx.Response(200, content=b"img-frame-bytes")
         if url.endswith("avatar.jpg"):
             return httpx.Response(200, content=b"avatar-bytes")
+        if url.endswith("cn.gif"):
+            return httpx.Response(200, content=b"flag-bytes")
+        if url.endswith("fav_badge.png"):
+            return httpx.Response(200, content=b"fav-badge-bytes")
+        if url.endswith(("award1.png", "award2.png")):
+            return httpx.Response(200, content=b"award-bytes")
+        if url.endswith(("b1.png", "b2.png")):
+            return httpx.Response(200, content=b"badge-bytes")
+        if url.endswith("group.jpg"):
+            return httpx.Response(200, content=b"group-bytes")
         if url.endswith("capsule.jpg"):
             return httpx.Response(200, content=b"capsule-bytes")
         if "/a" in url and url.endswith(".jpg"):
@@ -1436,7 +1519,31 @@ async def test_get_player_profile_supports_animated_bg_frame_and_achievement_for
     client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path)
     try:
         profile = await client.get_player_profile("76561198809377434")
+        assert profile is not None
         assert profile.player_name == "Misty"
+        assert profile.theme_id == "MidnightTheme"
+        assert profile.location == "Chengdu, Sichuan, China"
+        assert profile.flag_image == b"flag-bytes"
+        assert profile.level == 30
+        assert profile.favorite_badge is not None
+        assert profile.favorite_badge.name == "RABI-RIBI!"
+        assert profile.favorite_badge.xp == "500 点经验值"
+        assert profile.favorite_badge.icon == b"fav-badge-bytes"
+        assert profile.status_kind == "online"
+        assert profile.status_text == "当前在线"
+        assert profile.awards_count == "2"
+        assert len(profile.award_icons) == 2
+        assert profile.badges_count == "48"
+        assert len(profile.badge_icons) == 2
+        assert [(c.label, c.count) for c in profile.count_links] == [
+            ("游戏", "164"),
+            ("库存", None),
+        ]
+        assert profile.groups_count == "1"
+        assert profile.primary_group is not None
+        assert profile.primary_group.name == "Archi's SC Farm"
+        assert profile.primary_group.member_count == "5,420,257 名成员"
+        assert profile.primary_group.avatar == b"group-bytes"
         assert profile.background == b"animated-poster-bytes"
         assert profile.avatar == b"avatar-bytes"
         assert profile.avatar_frame == b"static-frame-bytes"
@@ -1445,19 +1552,32 @@ async def test_get_player_profile_supports_animated_bg_frame_and_achievement_for
 
         g0, g1, g2 = profile.games
         assert (g0.completed_achievements, g0.total_achievements) == (121, 121)
+        assert g0.rare_achievements_text == "45 项为稀有"
+        assert g0.is_perfect is True
         # 仅抓取前 5 个成就图标，忽略第 6 个和 plus_more
         assert len(g0.achievements) == 5
         assert not any(url.endswith("a6.jpg") for url in requested_urls)
         assert not any(url.endswith("frame_anim.png") for url in requested_urls)
 
         assert (g1.completed_achievements, g1.total_achievements) == (4, 15)
-        assert g1.last_played == "当前正在游戏"
+        assert g1.last_played == ""
+        assert g1.is_perfect is False
         assert (g2.completed_achievements, g2.total_achievements) == (12, 26)
 
-        # 静态背景与仅含 <img> 的头像框同样可正常提取
+        # 静态背景、仅含 <img> 的头像框与游戏中状态同样可正常提取
         static_profile = await client.get_player_profile("76561198000000002")
+        assert static_profile is not None
         assert static_profile.background == b"static-bg-bytes"
         assert static_profile.avatar_frame == b"img-frame-bytes"
+        assert static_profile.status_kind == "in-game"
+        assert static_profile.status_game_name == "Celeste"
+
+        # steam info 专属图片全部走内存拉取，不写入磁盘缓存目录
+        assert os.listdir(tmp_path) == []
+
+        # 错误页与非 200 响应直接返回 None，不构造 Unknown 残图
+        assert await client.get_player_profile("76561198000000404") is None
+        assert await client.get_player_profile("76561198000000500") is None
     finally:
         await client.aclose()
 
@@ -1728,5 +1848,476 @@ async def test_store_assets_hashed_urls_cache_sharing_batch_prefetch_and_securit
         assert await client.fetch_game_portrait("10051") == b"batch-portrait"
         assert await client.fetch_game_portrait("90000") == b"disk-hit"
         assert len(browse_batches) == after_prefetch
+    finally:
+        await client.aclose()
+
+
+async def test_miniprofile_presence_parsing_cache_reuse_and_failure_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncio
+
+    from nonebot_plugin_steam_info_next.infra import steam_client as sc_mod
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.models import InGamePresence
+
+    now = [1000.0]
+    monkeypatch.setattr(sc_mod.time, "monotonic", lambda: now[0])
+
+    miniprofile_calls: list[tuple[str, str]] = []
+    sid_rich = "76561198000000001"
+    sid_blank = "76561198000000002"
+    sid_fail = "76561198000000003"
+    sid_err = "76561198000000004"
+    acc_rich = str(int(sid_rich) - sc_mod.STEAM_ID_OFFSET)
+    acc_blank = str(int(sid_blank) - sc_mod.STEAM_ID_OFFSET)
+    acc_fail = str(int(sid_fail) - sc_mod.STEAM_ID_OFFSET)
+    acc_err = str(int(sid_err) - sc_mod.STEAM_ID_OFFSET)
+    fail_503 = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/miniprofile/" in url:
+            accept_lang = request.headers.get("accept-language", "")
+            miniprofile_calls.append((url, accept_lang))
+            if f"/miniprofile/{acc_rich}/json" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "avatar_frame": "https://example.com/frame_hd2.png",
+                        "in_game": {
+                            "name": "  HELLDIVERS™ 绝地潜兵2 \n ",
+                            "rich_presence": "  在船舰上\r\n  准备跃迁  ",
+                        },
+                    },
+                )
+            if f"/miniprofile/{acc_blank}/json" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "in_game": {"name": "   ", "rich_presence": "\n\t  "},
+                    },
+                )
+            if f"/miniprofile/{acc_fail}/json" in url:
+                if fail_503:
+                    return httpx.Response(503)
+                return httpx.Response(
+                    200,
+                    json={"in_game": {"name": "蔚蓝", "rich_presence": "第 7 章"}},
+                )
+            if f"/miniprofile/{acc_err}/json" in url:
+                raise httpx.ConnectError("miniprofile unreachable")
+        if "frame_hd2.png" in url:
+            return httpx.Response(200, content=b"hd2-frame")
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path, cache_ttl=60)
+    try:
+        # 并发调用 fetch_avatar_frame + fetch_in_game_presence 复用同一次 miniprofile 请求，且携带中文语言头
+        frame, presence = await asyncio.gather(
+            client.fetch_avatar_frame(sid_rich),
+            client.fetch_in_game_presence(sid_rich),
+        )
+        assert frame == b"hd2-frame"
+        assert presence == InGamePresence(
+            game_name="HELLDIVERS™ 绝地潜兵2",
+            rich_presence="在船舰上 准备跃迁",
+        )
+        assert len(miniprofile_calls) == 1
+        assert miniprofile_calls[0][1] == "zh-CN,zh;q=0.9,en;q=0.8"
+
+        # 30 秒短缓存期内再次查询零额外请求；超期后重新拉取
+        assert await client.fetch_in_game_presence(sid_rich) == presence
+        assert len(miniprofile_calls) == 1
+        now[0] += 31.0
+        assert await client.fetch_in_game_presence(sid_rich) == presence
+        assert len(miniprofile_calls) == 2
+
+        # 空白字符串规范化为 None；非法 SteamID 直接降级返回空结构
+        assert await client.fetch_in_game_presence(sid_blank) == InGamePresence()
+        assert await client.fetch_in_game_presence("not-a-steam-id") == InGamePresence()
+        assert await client.fetch_in_game_presence("12345") == InGamePresence()
+
+        # 非 200 与网络异常静默降级，失败缓存 15s 内不重复请求，且头像框不误写 _none 标记
+        assert await client.fetch_in_game_presence(sid_fail) == InGamePresence()
+        assert await client.fetch_avatar_frame(sid_fail) is None
+        assert not (tmp_path / f"avatar_frame_{sid_fail}_none").exists()
+        fail_count_before = sum(1 for u, _ in miniprofile_calls if acc_fail in u)
+        assert fail_count_before == 1
+
+        fail_503 = False
+        now[0] += 16.0
+        assert await client.fetch_in_game_presence(sid_fail) == InGamePresence(
+            game_name="蔚蓝", rich_presence="第 7 章"
+        )
+        assert await client.fetch_in_game_presence(sid_err) == InGamePresence()
+    finally:
+        await client.aclose()
+
+
+async def test_get_player_summaries_handles_null_response_and_malformed_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+
+    mode = "null_response"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        if mode == "null_response":
+            return httpx.Response(200, json={"response": None})
+        return httpx.Response(
+            200,
+            json={
+                "response": {
+                    "players": [
+                        _raw_player("76561198000000001", "Alice"),
+                        {
+                            **_raw_player("76561198000000002", "BadState"),
+                            "personastate": "invalid",
+                        },
+                        {
+                            **_raw_player("76561198000000003", "BoolState"),
+                            "personastate": True,
+                        },
+                        {
+                            **_raw_player("76561198000000004", "BoolLogoff"),
+                            "lastlogoff": True,
+                        },
+                        "not-a-dict",
+                    ]
+                }
+            },
+        )
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"])
+    try:
+        assert await client.get_player_summaries(["76561198000000001"]) == []
+
+        mode = "mixed"
+        players = await client.get_player_summaries(
+            [
+                "76561198000000001",
+                "76561198000000002",
+                "76561198000000003",
+                "76561198000000004",
+            ]
+        )
+        assert [p.steam_id for p in players] == [
+            "76561198000000001",
+            "76561198000000004",
+        ]
+        assert players[1].last_logoff is None
+    finally:
+        await client.aclose()
+
+
+async def test_miniprofile_game_switch_real_inflight_dedup_and_cancellation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncio
+
+    from nonebot_plugin_steam_info_next.infra import steam_client as sc_mod
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+    from nonebot_plugin_steam_info_next.models import InGamePresence
+
+    now = [2000.0]
+    monkeypatch.setattr(sc_mod.time, "monotonic", lambda: now[0])
+
+    sid_switch = "76561198000000011"
+    sid_dedup = "76561198000000012"
+    sid_cancel_waiter = "76561198000000013"
+    sid_cancel_leader = "76561198000000014"
+    acc_switch = str(int(sid_switch) - sc_mod.STEAM_ID_OFFSET)
+    acc_dedup = str(int(sid_dedup) - sc_mod.STEAM_ID_OFFSET)
+    acc_cancel_waiter = str(int(sid_cancel_waiter) - sc_mod.STEAM_ID_OFFSET)
+    acc_cancel_leader = str(int(sid_cancel_leader) - sc_mod.STEAM_ID_OFFSET)
+
+    switch_stage = [0]
+    call_counts: dict[str, int] = {}
+    entered: dict[str, asyncio.Event] = {
+        acc_dedup: asyncio.Event(),
+        acc_cancel_waiter: asyncio.Event(),
+        acc_cancel_leader: asyncio.Event(),
+    }
+    release: dict[str, asyncio.Event] = {
+        acc_dedup: asyncio.Event(),
+        acc_cancel_waiter: asyncio.Event(),
+        acc_cancel_leader: asyncio.Event(),
+    }
+
+    async def fake_send(
+        self: httpx.AsyncClient, request: httpx.Request, **kwargs: object
+    ) -> httpx.Response:
+        url = str(request.url)
+        if f"/miniprofile/{acc_switch}/json" in url:
+            call_counts[acc_switch] = call_counts.get(acc_switch, 0) + 1
+            if switch_stage[0] == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "in_game": {
+                            "name": "绝地潜兵2",
+                            "is_non_steam": False,
+                            "logo": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/553850/h1/capsule_231x87.jpg",
+                            "rich_presence": "在船舰上",
+                        }
+                    },
+                )
+            if switch_stage[0] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "in_game": {
+                            "name": "蔚蓝",
+                            "is_non_steam": False,
+                            "logo": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/504230/h2/capsule_231x87.jpg",
+                            "rich_presence": "第 7 章",
+                        }
+                    },
+                )
+            if switch_stage[0] == 2:
+                # 模拟 Steam 服务端 miniprofile 尚未切到新游戏，logo 仍指向旧 AppID
+                return httpx.Response(
+                    200,
+                    json={
+                        "in_game": {
+                            "name": "绝地潜兵2",
+                            "is_non_steam": False,
+                            "logo": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/553850/h1/capsule_231x87.jpg",
+                            "rich_presence": "旧游戏状态",
+                        }
+                    },
+                )
+            if switch_stage[0] == 3:
+                # 模拟 Steam 社区尚未同步出 in_game 字段（空闲响应），不得打上目标游戏缓存标签
+                return httpx.Response(200, json={"persona_name": "Alice"})
+            if switch_stage[0] == 4:
+                # 模拟非 Steam 游戏快捷方式，不能匹配 Steam AppID
+                return httpx.Response(
+                    200,
+                    json={
+                        "in_game": {
+                            "name": "本地软件",
+                            "is_non_steam": True,
+                            "rich_presence": "",
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "in_game": {
+                        "name": "艾尔登法环",
+                        "is_non_steam": False,
+                        "logo": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1245620/capsule_231x87.jpg",
+                        "rich_presence": "宁姆格福",
+                    }
+                },
+            )
+
+        for acc, title in (
+            (acc_dedup, "共享请求"),
+            (acc_cancel_waiter, "等待者取消"),
+            (acc_cancel_leader, "领导者取消"),
+        ):
+            if f"/miniprofile/{acc}/json" in url:
+                call_counts[acc] = call_counts.get(acc, 0) + 1
+                entered[acc].set()
+                await release[acc].wait()
+                return httpx.Response(
+                    200,
+                    json={
+                        "in_game": {
+                            "name": title,
+                            "is_non_steam": False,
+                            "logo": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/730/capsule_231x87.jpg",
+                            "rich_presence": "在线",
+                        }
+                    },
+                )
+
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", fake_send)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path, cache_ttl=60)
+    try:
+        # 1. 30 秒内切游戏绕过旧游戏缓存；依据真实 logo URL 核对 AppID，防旧游戏/空闲/非 Steam 错配
+        p1 = await client.fetch_in_game_presence(sid_switch, expected_game_id="553850")
+        assert p1 == InGamePresence(game_name="绝地潜兵2", rich_presence="在船舰上")
+        assert call_counts[acc_switch] == 1
+
+        # 同一游戏命中缓存
+        assert (
+            await client.fetch_in_game_presence(sid_switch, expected_game_id="553850")
+            == p1
+        )
+        assert call_counts[acc_switch] == 1
+
+        # 切换为 504230：立即绕过 553850 缓存拉新
+        switch_stage[0] = 1
+        p2 = await client.fetch_in_game_presence(sid_switch, expected_game_id="504230")
+        assert p2 == InGamePresence(game_name="蔚蓝", rich_presence="第 7 章")
+        assert call_counts[acc_switch] == 2
+
+        # 切换为 1245620，但 Steam 返回 logo 仍是 553850：防错配回退空 InGamePresence
+        switch_stage[0] = 2
+        assert (
+            await client.fetch_in_game_presence(sid_switch, expected_game_id="1245620")
+            == InGamePresence()
+        )
+        assert call_counts[acc_switch] == 3
+
+        # 社区尚未同步出 in_game 字段：返回空且不缓存为 1245620，下次可立即拉新
+        switch_stage[0] = 3
+        assert (
+            await client.fetch_in_game_presence(sid_switch, expected_game_id="1245620")
+            == InGamePresence()
+        )
+        assert call_counts[acc_switch] == 4
+
+        # is_non_steam=True 同样不匹配 Steam AppID，且不锁死 1245620 缓存
+        switch_stage[0] = 4
+        assert (
+            await client.fetch_in_game_presence(sid_switch, expected_game_id="1245620")
+            == InGamePresence()
+        )
+        assert call_counts[acc_switch] == 5
+
+        switch_stage[0] = 5
+        assert await client.fetch_in_game_presence(
+            sid_switch, expected_game_id="1245620"
+        ) == InGamePresence(game_name="艾尔登法环", rich_presence="宁姆格福")
+        assert call_counts[acc_switch] == 6
+
+        # 2. 真实重叠并发请求只发一次 HTTP
+        t1 = asyncio.create_task(
+            client.fetch_in_game_presence(sid_dedup, expected_game_id="730")
+        )
+        await entered[acc_dedup].wait()
+        t2 = asyncio.create_task(
+            client.fetch_in_game_presence(sid_dedup, expected_game_id="730")
+        )
+        await asyncio.sleep(0)
+        release[acc_dedup].set()
+        res1, res2 = await asyncio.gather(t1, t2)
+        assert (
+            res1 == res2 == InGamePresence(game_name="共享请求", rich_presence="在线")
+        )
+        assert call_counts[acc_dedup] == 1
+
+        # 3. 并发等待者取消不影响发起者正常完成与写入缓存
+        leader = asyncio.create_task(
+            client.fetch_in_game_presence(sid_cancel_waiter, expected_game_id="730")
+        )
+        await entered[acc_cancel_waiter].wait()
+        waiter = asyncio.create_task(
+            client.fetch_in_game_presence(sid_cancel_waiter, expected_game_id="730")
+        )
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release[acc_cancel_waiter].set()
+        assert await leader == InGamePresence(
+            game_name="等待者取消", rich_presence="在线"
+        )
+        assert call_counts[acc_cancel_waiter] == 1
+        assert await client.fetch_in_game_presence(
+            sid_cancel_waiter, expected_game_id="730"
+        ) == InGamePresence(game_name="等待者取消", rich_presence="在线")
+        assert call_counts[acc_cancel_waiter] == 1
+
+        # 4. 发起者取消时唤醒等待者（优雅降级为空结构）且不污染缓存，后续调用可重新拉取
+        leader2 = asyncio.create_task(
+            client.fetch_in_game_presence(sid_cancel_leader, expected_game_id="730")
+        )
+        await entered[acc_cancel_leader].wait()
+        waiter2 = asyncio.create_task(
+            client.fetch_in_game_presence(sid_cancel_leader, expected_game_id="730")
+        )
+        await asyncio.sleep(0)
+        leader2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await leader2
+        assert await waiter2 == InGamePresence()
+        assert sid_cancel_leader not in client._miniprofile_inflight
+        release[acc_cancel_leader].set()
+        assert await client.fetch_in_game_presence(
+            sid_cancel_leader, expected_game_id="730"
+        ) == InGamePresence(game_name="领导者取消", rich_presence="在线")
+        assert call_counts[acc_cancel_leader] == 2
+    finally:
+        await client.aclose()
+
+
+async def test_store_detail_browse_fallback_unknown_language_and_profile_header_digest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+    )
+
+    profile_html = """
+    <html><head><title>Steam 社区 :: Tester</title></head><body>
+      <div class="recent_game">
+        <div class="game_name">Game A</div>
+        <img class="game_capsule" src="https://cdn.example.com/a/capsule.jpg" />
+        <div class="game_info_details">总时数 1 小时</div>
+      </div>
+      <div class="recent_game">
+        <div class="game_name">Game B</div>
+        <img class="game_capsule" src="https://cdn.example.com/b/capsule.jpg" />
+        <div class="game_info_details">总时数 2 小时</div>
+      </div>
+    </body></html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "appdetails" in url:
+            return httpx.Response(503)
+        if "GetNumberOfCurrentPlayers" in url:
+            return httpx.Response(
+                200, json={"response": {"result": 1, "player_count": 5}}
+            )
+        if "IStoreBrowseService" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "response": {
+                        "store_items": [
+                            {
+                                "appid": 777777,
+                                "name": "Browse Only Game",
+                                "is_free": False,
+                            }
+                        ]
+                    }
+                },
+            )
+        if url.endswith("/profiles/76561198000000099"):
+            return httpx.Response(200, text=profile_html)
+        if url == "https://cdn.example.com/a/capsule.jpg":
+            return httpx.Response(200, content=b"img-a")
+        if url == "https://cdn.example.com/b/capsule.jpg":
+            return httpx.Response(200, content=b"img-b")
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path)
+    try:
+        # appdetails 失败降级 Browse 时 supports_schinese 为 None（未知），不误判为「无简中」
+        detail = await client.fetch_store_game_detail("777777")
+        assert detail is not None
+        assert detail.name == "Browse Only Game"
+        assert detail.supports_schinese is None
+
+        # 同文件名不同路径的近期游戏胶囊封面直接内存独立拉取，不互串且不写盘
+        profile = await client.get_player_profile("76561198000000099")
+        assert profile is not None
+        assert [g.game_image for g in profile.games] == [b"img-a", b"img-b"]
+        assert os.listdir(tmp_path) == []
     finally:
         await client.aclose()

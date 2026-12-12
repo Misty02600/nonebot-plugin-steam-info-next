@@ -7,7 +7,7 @@ from nonebot.exception import FinishedException
 from nonebot.params import Depends
 from nonebot.permission import SUPERUSER
 from nonebot_plugin_alconna import UniMessage
-from nonebot_plugin_uninfo import ADMIN, OWNER
+from nonebot_plugin_uninfo import ADMIN
 from nonebot_plugin_uniref import (
     RefContext,
     RefUnavailableError,
@@ -18,7 +18,7 @@ from nonebot_plugin_uniref import (
 
 from ..runtime import get_availability
 
-ADMIN_PERMISSION = ADMIN() | OWNER() | SUPERUSER
+ADMIN_PERMISSION = ADMIN() | SUPERUSER
 
 
 async def _guard_scene(bot: Bot, refs: RefContext) -> None:

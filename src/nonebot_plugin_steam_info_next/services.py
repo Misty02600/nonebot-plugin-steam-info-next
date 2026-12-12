@@ -194,33 +194,52 @@ def format_play_changes(
 async def build_friend_status_items(
     players: Sequence[PlayerSummary],
     client: SteamAPIClient,
+    *,
+    gaming_only_assets: bool = False,
 ) -> list[FriendStatusItem]:
-    """并发拉取玩家头像、头像框与游戏图标，组装好友状态卡片行数据。"""
+    """并发拉取玩家头像、头像框、游戏图标与在玩 Rich Presence，组装好友状态卡片行数据。
+
+    当 ``gaming_only_assets=True``（如 ``all`` 模式折叠非在玩分组）时，
+    跳过未在游玩成员的头像与头像框拉取，仅保留状态与分组计数所需字段。
+    """
 
     async def _build_one(player: PlayerSummary) -> FriendStatusItem:
-        avatar_task = client.fetch_avatar(player)
-        frame_task = client.fetch_avatar_frame(player.steam_id)
         if player.game_id is not None:
-            avatar, avatar_frame, game_icon = await asyncio.gather(
-                avatar_task,
-                frame_task,
+            avatar, avatar_frame, game_icon, presence = await asyncio.gather(
+                client.fetch_avatar(player),
+                client.fetch_avatar_frame(player.steam_id),
                 client.fetch_game_icon(player.game_id),
+                client.fetch_in_game_presence(
+                    player.steam_id, expected_game_id=player.game_id
+                ),
             )
+            game_name = presence.game_name or player.game_name
+            rich_presence = presence.rich_presence
         else:
-            avatar, avatar_frame = await asyncio.gather(avatar_task, frame_task)
+            if gaming_only_assets and player.game_name is None:
+                avatar = b""
+                avatar_frame = None
+            else:
+                avatar, avatar_frame = await asyncio.gather(
+                    client.fetch_avatar(player),
+                    client.fetch_avatar_frame(player.steam_id),
+                )
             game_icon = None
+            game_name = player.game_name
+            rich_presence = None
 
         return FriendStatusItem(
             steam_id=player.steam_id,
             avatar=avatar,
             name=player.persona_name,
             status=resolve_player_status(
-                player.persona_state, player.game_name, player.last_logoff
+                player.persona_state, game_name, player.last_logoff
             ),
             personastate=player.persona_state,
             avatar_frame=avatar_frame,
             game_icon=game_icon,
-            game_name=player.game_name,
+            game_name=game_name,
+            rich_presence=rich_presence,
         )
 
     return list(await asyncio.gather(*(_build_one(player) for player in players)))

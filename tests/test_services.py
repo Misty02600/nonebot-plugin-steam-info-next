@@ -43,6 +43,7 @@ def test_steam_id_and_friend_code_conversion() -> None:
     assert parse_steam_id(str(1 << 32)) is None
     assert parse_steam_id(str(STEAM_ID_OFFSET)) is None
     assert parse_steam_id("999999999999999999999") is None
+    assert parse_steam_id("9" * 5000) is None
     assert parse_steam_id("not-a-number") is None
     assert parse_steam_id("²") is None
     assert parse_steam_id("７６５６１１９８００００００００１") is None
@@ -104,15 +105,32 @@ def test_steam_info_state_tracks_start_change_stop_and_retains_active() -> None:
 
 
 async def test_build_friend_status_items_fetches_assets_and_maps_status() -> None:
+    from nonebot_plugin_steam_info_next.models import InGamePresence
     from nonebot_plugin_steam_info_next.services import build_friend_status_items
+    from nonebot_plugin_steam_info_next.utils import resolve_player_status
+
+    assert resolve_player_status(3, None, None) == "离开"
+    assert resolve_player_status(4, None, None) == "离开"
+
+    async def fake_presence(
+        steam_id: str, *, expected_game_id: str | None = None
+    ) -> InGamePresence:
+        if steam_id == "1" and expected_game_id == "553850":
+            return InGamePresence(
+                game_name="HELLDIVERS™ 绝地潜兵2",
+                rich_presence="在船舰上",
+            )
+        return InGamePresence()
 
     fake_client = SimpleNamespace(
         fetch_avatar=AsyncMock(return_value=b"avatar"),
         fetch_avatar_frame=AsyncMock(return_value=b"frame"),
         fetch_game_icon=AsyncMock(return_value=b"icon"),
+        fetch_in_game_presence=AsyncMock(side_effect=fake_presence),
     )
     players = [
-        _summary("1", "Alice", state=1, game="Hades II", game_id="1145350"),
+        _summary("1", "Alice", state=1, game="HELLDIVERS 2", game_id="553850"),
+        _summary("1b", "Misty", state=1, game="Celeste", game_id="504230"),
         _summary("2", "Bob", state=3, game=None),
         _summary("3", "Carol", state=0, last_logoff=None),
     ]
@@ -121,10 +139,48 @@ async def test_build_friend_status_items_fetches_assets_and_maps_status() -> Non
         players,
         fake_client,  # type: ignore[arg-type]
     )
-    assert [item.status for item in items] == ["Hades II", "离开", "离线"]
+    assert [item.game_name for item in items] == [
+        "HELLDIVERS™ 绝地潜兵2",
+        "Celeste",
+        None,
+        None,
+    ]
+    assert [item.status for item in items] == [
+        "HELLDIVERS™ 绝地潜兵2",
+        "Celeste",
+        "离开",
+        "离线",
+    ]
+    assert [item.rich_presence for item in items] == ["在船舰上", None, None, None]
     assert items[0].game_icon == b"icon"
-    assert items[1].game_icon is None
-    fake_client.fetch_game_icon.assert_awaited_once_with("1145350")
+    assert items[1].game_icon == b"icon"
+    assert items[2].game_icon is None
+    assert [call.args[0] for call in fake_client.fetch_game_icon.await_args_list] == [
+        "553850",
+        "504230",
+    ]
+    # 仅对 game_id 非空的在玩玩家拉取 Rich Presence 并透传 expected_game_id
+    assert [
+        (call.args[0], call.kwargs.get("expected_game_id"))
+        for call in fake_client.fetch_in_game_presence.await_args_list
+    ] == [("1", "553850"), ("1b", "504230")]
+
+    # gaming_only_assets=True 时跳过非在玩玩家的头像与头像框拉取
+    fake_client.fetch_avatar.reset_mock()
+    fake_client.fetch_avatar_frame.reset_mock()
+    compact_items = await build_friend_status_items(
+        players,
+        fake_client,  # type: ignore[arg-type]
+        gaming_only_assets=True,
+    )
+    assert [
+        call.args[0].steam_id for call in fake_client.fetch_avatar.await_args_list
+    ] == ["1", "1b"]
+    assert [
+        call.args[0] for call in fake_client.fetch_avatar_frame.await_args_list
+    ] == ["1", "1b"]
+    assert compact_items[2].avatar == b""
+    assert compact_items[3].avatar == b""
 
 
 def test_filter_ignored_games_by_name_appid_and_transitions() -> None:
@@ -522,6 +578,12 @@ async def test_store_url_extraction_itad_config_and_card_owners_cap(
         == "730"
     )
     assert extract_store_app_id("https://store.steampowered.com/app/0/") is None
+    assert extract_store_app_id("https://notstore.steampowered.com/app/730/") is None
+    assert extract_store_app_id("https://store.steampowered.com/app/730abc") is None
+    assert extract_store_app_id("看看store.steampowered.com/app/730，太好玩了") == "730"
+    assert (
+        extract_store_app_id(f"https://store.steampowered.com/app/{'9' * 5000}") is None
+    )
     assert extract_store_app_id("hello world") is None
 
     owned_store = OwnedGamesStore(tmp_path / "owned.json")

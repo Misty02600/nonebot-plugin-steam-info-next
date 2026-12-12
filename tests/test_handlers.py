@@ -124,6 +124,7 @@ async def test_steam_bare_and_help_commands(app: App) -> None:
             message=Message("steam"), group_id=1001, user_id=42
         )
         ctx.receive_event(bot, bare_group)
+        _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(bare_group, Message(query_mod.HELP_TEXT), result=None)
         ctx.should_finished(m.steam_help_cmd)
 
@@ -136,7 +137,9 @@ async def test_steam_bare_and_help_commands(app: App) -> None:
 
         help_private = fake_private_message_event_v11(message=Message("steam help"))
         ctx.receive_event(bot, help_private)
-        ctx.should_call_send(help_private, Message(query_mod.HELP_TEXT), result=None)
+        ctx.should_call_send(
+            help_private, Message("暂不支持在私聊中使用该命令"), result=None
+        )
         ctx.should_finished(m.steam_help_cmd)
 
 
@@ -482,10 +485,13 @@ async def test_bind_and_unbind_commands(
 async def test_play_command_view_on_off_and_permissions(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, identities
 ) -> None:
+    from nonebot_plugin_steam_info_next.bot import tasks as tasks_mod
     from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
     from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
 
     monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
+    test_baselines = {identities.qq: object()}
+    monkeypatch.setattr(tasks_mod, "baselines", test_baselines)
 
     async with app.test_matcher(_all_matchers()) as ctx:
         adapter = nonebot.get_adapter(Adapter)
@@ -571,6 +577,7 @@ async def test_play_command_view_on_off_and_permissions(
             ctx.should_not_pass_rule(m.steam_cmd)
 
     assert scene_store.is_enabled(identities.qq, "play") is True
+    assert identities.qq not in test_baselines
 
 
 async def test_list_check_and_info_commands(
@@ -680,6 +687,25 @@ async def test_list_check_and_info_commands(
         )
         ctx.should_finished(m.steam_info_cmd)
     fake_client.get_player_profile.assert_awaited_once_with("76561197960278073")
+
+    # 主页抓取失败时直接回复错误提示，不调用渲染器
+    fake_client.get_player_profile = AsyncMock(return_value=None)
+    async with app.test_matcher([m.steam_cmd, m.steam_info_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        fail_event = fake_group_message_event_v11(
+            message=Message("steam info 76561197960278073"),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, fail_event)
+        ctx.should_call_send(
+            fail_event,
+            Message("获取 Steam 个人主页失败，请稍后重试"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_info_cmd)
+    fake_renderer.render_player_profile.assert_awaited_once()
 
 
 async def test_steam_check_uses_uninfo_scene_name_and_cached_avatar(
@@ -1681,3 +1707,140 @@ async def test_member_leave_notice_auto_unbinds_group_and_guild(
     assert owned_store.has_baseline("76561198000000014")
     assert scene_store.get_bind(identities.discord, dc_bot_user) is not None
     assert owned_store.has_baseline("76561198000000015")
+
+    # 3. Telegram 群组退群（GROUP）同步清理该群及其下所有论坛话题（parent=GUILD:<chat_id>）绑定
+    tg_group = SceneRef("Telegram", SceneKind.GROUP, "-1001")
+    tg_guild = SceneRef("Telegram", SceneKind.GUILD, "-1001")
+    tg_topic = SceneRef("Telegram", SceneKind.CHANNEL_TEXT, "-1001:42")
+    tg_user = UserRef("Telegram", "555")
+    scene_store.bind(tg_group, tg_user, "76561198000000021")
+    scene_store.bind(tg_topic, tg_user, "76561198000000022", parent_scene=tg_guild)
+    owned_store.merge_baseline("76561198000000021", ["730"])
+    owned_store.merge_baseline("76561198000000022", ["400"])
+
+    await bind_mod.member_leave_handle(
+        SimpleNamespace(self_id="999"),  # type: ignore[arg-type]
+        SimpleNamespace(),  # type: ignore[arg-type]
+        SimpleNamespace(user=SimpleNamespace(id="555")),  # type: ignore[arg-type]
+        SimpleNamespace(scene_ref=tg_group, user_ref=tg_user),  # type: ignore[arg-type]
+    )
+    assert scene_store.get_bind(tg_group, tg_user) is None
+    assert scene_store.get_bind(tg_topic, tg_user) is None
+    assert not owned_store.has_baseline("76561198000000021")
+    assert not owned_store.has_baseline("76561198000000022")
+
+
+async def test_silent_owned_refresh_preserves_other_group_broadcasts_and_skips_unbound(
+    app: App,
+    monkeypatch: pytest.MonkeyPatch,
+    scene_store,
+    identities,
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from nonebot_plugin_steam_info_next.bot import runtime
+    from nonebot_plugin_steam_info_next.bot.handlers import bind as bind_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import manage as manage_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+    from nonebot_plugin_steam_info_next.infra.storage import OwnedGamesStore
+    from nonebot_plugin_steam_info_next.models import OwnedGame
+
+    owned_store = OwnedGamesStore(tmp_path / "owned_games.json")
+    steam_id = "76561197960278073"  # friend code 12345
+    # 群 1001 已开启 library 且已有旧基线；玩家刚买了新游戏 1245620 尚未轮询播报
+    scene_store.bind(identities.qq, identities.user, steam_id)
+    owned_store.merge_baseline(steam_id, ["367520"])
+    owned_store.save()
+
+    fake_client = AsyncMock()
+    fake_client.lookup_player = AsyncMock(return_value=_summary(steam_id, "Alice"))
+    fake_client.get_owned_games = AsyncMock(
+        return_value=[OwnedGame("367520", "HK"), OwnedGame("1245620", "Elden Ring")]
+    )
+    monkeypatch.setattr(bind_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(bind_mod, "get_owned_games_store", lambda: owned_store)
+    monkeypatch.setattr(bind_mod, "get_steam_client", lambda: fake_client)
+    monkeypatch.setattr(manage_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(manage_mod, "get_owned_games_store", lambda: owned_store)
+    monkeypatch.setattr(manage_mod, "get_steam_client", lambda: fake_client)
+
+    # 1. 群 1002 绑定同一 SteamID，以及随后 1002 执行 steam library off -> on，均不得静默吞掉 1001 待播的新游戏
+    async with app.test_matcher([m.steam_cmd, m.steam_bind_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        bind_g2 = fake_group_message_event_v11(
+            message=Message("steam bind 12345"), group_id=1002, user_id=42
+        )
+        ctx.receive_event(bot, bind_g2)
+        _expect_group_session(ctx, 1002, 42)
+        ctx.should_call_send(
+            bind_g2,
+            Message(f"已绑定你的 SteamID 为 Alice（{steam_id}）"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_bind_cmd)
+
+        # 同群重复绑定相同 SteamID 同样不触发静默刷新
+        rebind_same = fake_group_message_event_v11(
+            message=Message("steam bind 12345"), group_id=1002, user_id=42
+        )
+        ctx.receive_event(bot, rebind_same)
+        ctx.should_call_send(
+            rebind_same,
+            Message(f"已更新你的 SteamID 为 Alice（{steam_id}）"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_bind_cmd)
+
+    if runtime.background_tasks:
+        await asyncio.gather(*list(runtime.background_tasks))
+    fake_client.get_owned_games.assert_not_awaited()
+    assert owned_store.get_known_ids(steam_id) == {"367520"}
+
+    scene_store.set_enabled(identities.qq2, "library", False)
+    async with app.test_matcher([m.steam_cmd, m.steam_library_on_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        lib_on_g2 = fake_group_message_event_v11(
+            message=Message("steam library on"),
+            group_id=1002,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, lib_on_g2)
+        _expect_group_session(ctx, 1002, 99)
+        ctx.should_call_send(lib_on_g2, Message("已开启新游戏入库播报"), result=None)
+        ctx.should_finished(m.steam_library_on_cmd)
+
+    if runtime.background_tasks:
+        await asyncio.gather(*list(runtime.background_tasks))
+    fake_client.get_owned_games.assert_not_awaited()
+    assert owned_store.get_known_ids(steam_id) == {"367520"}
+
+    # 2. 后台静默刷新在途期间账号被全部解绑：刷新返回后不复活孤立基线
+    orphan_id = "76561197960289184"
+    scene_store.bind(identities.qq, identities.user2, orphan_id)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_owned(sid: str):
+        entered.set()
+        await release.wait()
+        return [OwnedGame("730", "CS2")]
+
+    fake_client.get_owned_games = AsyncMock(side_effect=slow_owned)
+    runtime.schedule_owned_games_refresh(
+        [orphan_id],
+        client=fake_client,
+        owned_store=owned_store,
+        scene_store=scene_store,
+    )
+    await entered.wait()
+    scene_store.unbind(identities.qq, identities.user2)
+    release.set()
+    if runtime.background_tasks:
+        await asyncio.gather(*list(runtime.background_tasks))
+    assert not owned_store.has_baseline(orphan_id)

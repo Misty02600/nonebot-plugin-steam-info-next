@@ -79,6 +79,32 @@ class AchievementItem:
 
 
 @dataclass(slots=True)
+class ProfileBadge:
+    """个人主页顶部展示的最喜爱徽章数据。"""
+
+    name: str
+    xp: str
+    icon: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileCountLink:
+    """个人主页右侧栏中的单条统计计数项（如游戏、库存、截图、评测）。"""
+
+    label: str
+    count: str | None = None
+
+
+@dataclass(slots=True)
+class ProfilePrimaryGroup:
+    """个人主页右侧栏底部的主群组展示卡片数据。"""
+
+    name: str
+    member_count: str
+    avatar: bytes | None = None
+
+
+@dataclass(slots=True)
 class RecentGame:
     """个人主页中的单条近期游玩记录。"""
 
@@ -89,6 +115,8 @@ class RecentGame:
     achievements: list[AchievementItem] = field(default_factory=list)
     completed_achievements: int | None = None
     total_achievements: int | None = None
+    rare_achievements_text: str | None = None
+    is_perfect: bool = False
 
 
 @dataclass(slots=True)
@@ -100,8 +128,32 @@ class PlayerProfile:
     avatar: bytes
     avatar_frame: bytes | None = None
     background: bytes | None = None
+    theme_id: str = "DefaultTheme"
+    location: str | None = None
+    flag_image: bytes | None = None
+    level: int | None = None
+    favorite_badge: ProfileBadge | None = None
+    status_kind: Literal["online", "in-game", "offline"] = "offline"
+    status_text: str = "当前离线"
+    status_game_name: str | None = None
+    awards_count: str | None = None
+    award_icons: list[bytes] = field(default_factory=list)
+    badges_count: str | None = None
+    badge_icons: list[bytes] = field(default_factory=list)
+    count_links: list[ProfileCountLink] = field(default_factory=list)
+    groups_count: str | None = None
+    primary_group: ProfilePrimaryGroup | None = None
     recent_2_week_play_time: str | None = None
     games: list[RecentGame] = field(default_factory=list)
+    is_private: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class InGamePresence:
+    """Steam 社区 miniprofile 返回的游戏官方中文名与 Rich Presence 详细状态。"""
+
+    game_name: str | None = None
+    rich_presence: str | None = None
 
 
 @dataclass(slots=True)
@@ -116,6 +168,7 @@ class FriendStatusItem:
     avatar_frame: bytes | None = None
     game_icon: bytes | None = None
     game_name: str | None = None
+    rich_presence: str | None = None
 
 
 @dataclass(slots=True)
@@ -238,7 +291,7 @@ class StoreGameDetail:
     initial_price_cents: int | None = None
     final_price_cents: int | None = None
     discount_end_timestamp: int | None = None
-    supports_schinese: bool = False
+    supports_schinese: bool | None = None
     features: tuple[str, ...] = ()
     genres: tuple[str, ...] = ()
     short_description: str = ""

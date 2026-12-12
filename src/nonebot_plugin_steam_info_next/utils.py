@@ -8,8 +8,11 @@ import time
 
 STEAM_ID_OFFSET = 76561197960265728
 _MAX_ACCOUNT_ID = (1 << 32) - 1
+_MAX_STEAM_ID_DIGITS = 20
+_MAX_APP_ID_DIGITS = 10
 _STEAM_STORE_APP_RE = re.compile(
-    r"(?:https?://)?store\.steampowered\.com/app/(\d+)", re.IGNORECASE
+    r"(?<![A-Za-z0-9.-])(?:https?://)?store\.steampowered\.com/app/(\d+)(?![A-Za-z0-9_-])",
+    re.IGNORECASE,
 )
 
 
@@ -18,7 +21,10 @@ def parse_steam_id(raw: str) -> str | None:
     cleaned = raw.strip()
     if not (cleaned.isascii() and cleaned.isdecimal()):
         return None
-    value = int(cleaned)
+    stripped = cleaned.lstrip("0")
+    if not stripped or len(stripped) > _MAX_STEAM_ID_DIGITS:
+        return None
+    value = int(stripped)
     if 1 <= value <= _MAX_ACCOUNT_ID:
         return str(value + STEAM_ID_OFFSET)
     if STEAM_ID_OFFSET < value <= STEAM_ID_OFFSET + _MAX_ACCOUNT_ID:
@@ -36,8 +42,11 @@ def extract_store_app_id(text: str) -> str | None:
     match = _STEAM_STORE_APP_RE.search(text)
     if match is None:
         return None
-    value = int(match.group(1))
-    return str(value) if value > 0 else None
+    digits = match.group(1).lstrip("0")
+    if not digits or len(digits) > _MAX_APP_ID_DIGITS:
+        return None
+    value = int(digits)
+    return str(value) if 0 < value <= _MAX_ACCOUNT_ID else None
 
 
 def format_duration(seconds: float) -> str:
@@ -75,10 +84,10 @@ def resolve_player_status(
     """根据 Steam 在线状态码与当前游戏名计算卡片展示状态。"""
     if persona_state == 0:
         return format_offline_status(last_logoff)
-    if persona_state in (1, 2, 4):
+    if persona_state in (1, 2):
         return game_name if game_name is not None else "在线"
-    if persona_state == 3:
+    if persona_state in (3, 4):
         return game_name if game_name is not None else "离开"
     if persona_state in (5, 6):
-        return "在线"
+        return game_name if game_name is not None else "在线"
     return "未知"

@@ -6,7 +6,7 @@ from nonebot.adapters import Bot, Event
 from nonebot.log import logger
 from nonebot_plugin_alconna import At, AtAll, Match, UniMessage
 from nonebot_plugin_uninfo import Uninfo
-from nonebot_plugin_uniref import RefContext, RefUnavailableError, SceneKind
+from nonebot_plugin_uniref import RefContext, RefUnavailableError, SceneKind, SceneRef
 
 from ...infra.steam_client import SteamAPIUnavailable
 from ...models import PlayerSummary
@@ -30,11 +30,13 @@ def _prune_orphan_baseline(steam_id: str) -> None:
     if get_store().has_steam_id_anywhere(steam_id):
         return
     owned_store = get_owned_games_store()
-    if owned_store.remove_baseline(steam_id):
-        try:
-            owned_store.save()
-        except OSError as exc:
-            logger.warning(f"清理 Steam 账号 {steam_id} 孤立游戏库基线失败: {exc!r}")
+    if not owned_store.has_baseline(steam_id):
+        return
+    try:
+        with owned_store.transaction():
+            owned_store.remove_baseline(steam_id)
+    except OSError as exc:
+        logger.warning(f"清理 Steam 账号 {steam_id} 孤立游戏库基线失败: {exc!r}")
 
 
 async def _verify_steam_account(steam_id: str) -> tuple[PlayerSummary | None, bool]:
@@ -101,11 +103,14 @@ async def bind_handle(
 
     if previous_steam_id is not None and previous_steam_id != parsed_id:
         _prune_orphan_baseline(previous_steam_id)
-    schedule_owned_games_refresh(
-        [parsed_id],
-        client=get_steam_client(),
-        owned_store=get_owned_games_store(),
-    )
+    if previous_steam_id != parsed_id:
+        schedule_owned_games_refresh(
+            [parsed_id],
+            client=get_steam_client(),
+            owned_store=get_owned_games_store(),
+            scene_store=scene_store,
+            exclude_scene=refs.scene_ref,
+        )
     label = _format_account_label(parsed_id, player)
     suffix = "（暂无法连接 Steam API 校验，已先保存）" if api_unavailable else ""
 
@@ -184,10 +189,21 @@ async def member_leave_handle(
     scene_store = get_store()
     if scene.type in (SceneKind.GROUP, SceneKind.CHANNEL_TEXT):
         removed = scene_store.unbind(scene, user)
-        if removed is not None:
-            _prune_orphan_baseline(removed.steam_id)
+        # Telegram 论坛话题以 CHANNEL_TEXT 存盘、父场景为 GUILD:<chat_id>，但退群通知只给 GROUP:<chat_id>，
+        # 顺带按父级 GUILD 清理该群下的话题绑定（普通群无匹配记录直接空返回）。
+        topic_removed = (
+            scene_store.unbind_by_parent(
+                SceneRef(scene.namespace, SceneKind.GUILD, scene.id), user
+            )
+            if scene.type is SceneKind.GROUP
+            else []
+        )
+        all_removed = [*([] if removed is None else [removed]), *topic_removed]
+        for steam_id in {record.steam_id for record in all_removed}:
+            _prune_orphan_baseline(steam_id)
+        if all_removed:
             logger.info(
-                f"成员 {user.encode()} 离开场景 {scene.encode()}，已自动解绑 Steam 账号 {removed.steam_id}"
+                f"成员 {user.encode()} 离开场景 {scene.encode()}，已自动解绑 {len(all_removed)} 条 Steam 绑定"
             )
         return
 

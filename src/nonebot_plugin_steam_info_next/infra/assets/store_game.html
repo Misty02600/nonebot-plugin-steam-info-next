@@ -37,16 +37,21 @@
       {% endif %}
     </div>
 
+    {% if cn_label or features or genres %}
     <div class="store-tags-stack">
+      {% if cn_label or features %}
       <div class="store-feature-row">
         <div class="store-feature-pill">
+          {% if cn_label %}
           <span class="{% if supports_schinese %}store-feature-cn{% else %}store-feature-nocn{% endif %}">{{ cn_label }}</span>
+          {% endif %}
           {% for feat in features %}
-          <span class="store-feature-sep">|</span>
+          {% if cn_label or not loop.first %}<span class="store-feature-sep">|</span>{% endif %}
           <span>{{ feat }}</span>
           {% endfor %}
         </div>
       </div>
+      {% endif %}
       {% if genres %}
       <div class="store-genre-row">
         {% for genre in genres %}
@@ -55,6 +60,7 @@
       </div>
       {% endif %}
     </div>
+    {% endif %}
 
     <div class="store-metrics-grid">
       {% for metric in metrics %}

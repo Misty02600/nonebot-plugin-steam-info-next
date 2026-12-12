@@ -71,6 +71,7 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
     from nonebot_plugin_steam_info_next.bot import availability as availability_mod
     from nonebot_plugin_steam_info_next.bot import tasks
     from nonebot_plugin_steam_info_next.infra.storage import OwnedGamesStore
+    from nonebot_plugin_steam_info_next.models import InGamePresence
     from nonebot_plugin_steam_info_next.services import SteamInfoState
 
     qq = QQBot(nonebot.get_adapter(QQAdapter), "10001")
@@ -104,6 +105,7 @@ def task_rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scene_store, ident
         fetch_avatar=AsyncMock(return_value=b"avatar"),
         fetch_avatar_frame=AsyncMock(return_value=None),
         fetch_game_icon=AsyncMock(return_value=None),
+        fetch_in_game_presence=AsyncMock(return_value=InGamePresence()),
         fetch_game_background=AsyncMock(return_value=b"bg"),
         fetch_game_header=AsyncMock(return_value=b"hdr"),
         fetch_scene_avatar=AsyncMock(return_value=b"scene-avatar"),
@@ -252,14 +254,12 @@ async def test_discord_disconnect_does_not_clear_qq_baseline(
     r.qq_send.assert_not_awaited()
     r.discord_send.assert_not_awaited()
 
-    # Discord 断线仅清理 Discord 基线，不影响 QQ 群下一轮正常播报
-    await r.tasks.disconnect_bot(r.discord)
+    # Discord 离线后，下轮轮询自动清理 Discord 基线，不影响 QQ 群正常播报
     r.bots.pop(r.discord.self_id)
-    assert r.refs.qq in r.tasks.baselines
-    assert r.refs.discord not in r.tasks.baselines
-
     r.client.get_player_summaries.return_value = [_summary(game="Elden Ring")]
     await r.tasks.run_cycle()
+    assert r.refs.qq in r.tasks.baselines
+    assert r.refs.discord not in r.tasks.baselines
     r.qq_send.assert_awaited_once()
     r.discord_send.assert_not_awaited()
 
@@ -568,10 +568,13 @@ async def test_part_broadcast_renders_stacked_three_state_card(
     task_rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from nonebot_plugin_uninfo import SceneType
+    from nonebot_plugin_uniref import UserRef
 
     r = task_rig
     r.config.steam_broadcast_type = "part"
     r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    r.store.bind(r.refs.qq, r.refs.user2, "steam-2")
+    r.store.bind(r.refs.qq, UserRef("QQClient", "44"), "steam-3")
     monkeypatch.setattr(
         r.availability_mod,
         "get_interface",
@@ -888,7 +891,7 @@ async def test_disconnect_prunes_stale_state_and_reconnect_shares_state(
         ),
     )
 
-    # 1. 单平台在玩期间断线，离线期间停玩后重连：不因陈旧状态误报停玩
+    # 1. 单平台在玩期间离线跨过轮询周期，自动裁剪陈旧状态；恢复重连后不误报停玩
     r.bots.pop(r.discord.self_id)
     r.client.get_player_summaries.return_value = [
         _summary("steam-1", game="Elden Ring")
@@ -897,9 +900,10 @@ async def test_disconnect_prunes_stale_state_and_reconnect_shares_state(
     await r.tasks.run_cycle()
     assert r.state.get_players(["steam-1"])[0].summary.game_name == "Elden Ring"
 
-    await r.tasks.disconnect_bot(r.qq)
     r.bots.pop(r.qq.self_id)
+    await r.tasks.run_cycle()
     assert r.state.get_players(["steam-1"]) == []
+    assert r.refs.qq not in r.tasks.baselines
 
     # 重连后玩家已停玩：首轮轮询静默建立空状态基线，不误报停玩
     r.bots[r.qq.self_id] = r.qq
@@ -1000,3 +1004,166 @@ async def test_none_mode_skips_renderer_and_owned_cycle_isolates_send_errors(
     r.qq_send.side_effect = flaky_send
     await r.tasks.run_owned_games_cycle()
     assert delivered_groups == [1002]
+
+
+async def test_all_broadcast_filters_ignored_games_and_collapses_non_gaming(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+    from nonebot_plugin_uniref import UserRef
+
+    r = task_rig
+    r.config.steam_broadcast_type = "all"
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    r.store.bind(r.refs.qq, r.refs.user2, "steam-2")
+    r.store.bind(r.refs.qq, UserRef("QQClient", "44"), "steam-3")
+    r.store.add_ignored_game(r.refs.qq, "Wallpaper Engine")
+
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface(
+            [
+                SimpleNamespace(
+                    id="1001",
+                    type=SceneType.GROUP,
+                    name="测试群",
+                    avatar=None,
+                    parent=None,
+                )
+            ]
+        ),
+    )
+    await r.availability.initialize(r.qq)
+    delivery = r.availability.resolve_delivery(r.refs.qq, [r.qq])
+    assert delivery is not None
+
+    old = [
+        _tracked("steam-1", game=None),
+        _tracked("steam-2", game="Wallpaper Engine", game_id="431960"),
+        _tracked("steam-3", game=None),
+    ]
+    new = [
+        _tracked("steam-1", game="Hades II", game_id="1145350"),
+        _tracked("steam-2", game="Wallpaper Engine", game_id="431960"),
+        _tracked("steam-3", game=None),
+    ]
+
+    assert await r.tasks.broadcast_steam_info(
+        r.refs.qq, old, new, bot=delivery[0], target=delivery[1]
+    )
+    r.renderer.render_friends_status.assert_awaited_once()
+    assert (
+        r.renderer.render_friends_status.await_args.kwargs["collapse_non_gaming"]
+        is True
+    )
+    rendered_friends = r.renderer.render_friends_status.await_args.args[2]
+    # steam-2 的 Wallpaper Engine 被过滤后不进入「游戏中」，且仅对实际在玩的 steam-1 拉取头像
+    assert [(f.steam_id, f.game_name) for f in rendered_friends] == [
+        ("steam-1", "Hades II"),
+        ("steam-2", None),
+        ("steam-3", None),
+    ]
+    assert [
+        call.args[0].steam_id for call in r.client.fetch_avatar.await_args_list
+    ] == ["steam-1"]
+
+
+async def test_polling_guards_concurrent_unbind_toggle_and_owned_save_rollback(
+    task_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nonebot_plugin_uninfo import SceneType
+
+    from nonebot_plugin_steam_info_next.models import OwnedGame
+
+    r = task_rig
+    r.config.steam_broadcast_type = "part"
+    r.store.bind(r.refs.qq, r.refs.user, "steam-1")
+    r.store.bind(r.refs.qq, r.refs.user2, "steam-2")
+    monkeypatch.setattr(
+        r.availability_mod,
+        "get_interface",
+        lambda _bot: _fake_interface(
+            [SimpleNamespace(id="1001", type=SceneType.GROUP)]
+        ),
+    )
+    await r.availability.initialize(r.qq)
+
+    # 1. 建立游玩基线后，在 get_player_summaries 进行期间解绑 steam-2：不再播报且从场景基线移除
+    r.client.get_player_summaries.return_value = [
+        _summary("steam-1", game=None),
+        _summary("steam-2", game=None),
+    ]
+    await r.tasks.run_cycle()
+    assert len(r.tasks.baselines[r.refs.qq].players) == 2
+
+    async def summaries_with_concurrent_unbind(_ids: list[str]):
+        r.store.unbind(r.refs.qq, r.refs.user2)
+        return [
+            _summary("steam-1", game=None),
+            _summary("steam-2", game="Elden Ring", game_id="1245620"),
+        ]
+
+    r.client.get_player_summaries = AsyncMock(
+        side_effect=summaries_with_concurrent_unbind
+    )
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+    assert [p.summary.steam_id for p in r.tasks.baselines[r.refs.qq].players] == [
+        "steam-1"
+    ]
+
+    # 2. 渲染播报卡片期间场景关闭 play 开关：取消投递过期消息
+    async def render_and_disable_play(_items):
+        r.store.set_enabled(r.refs.qq, "play", False)
+        return b"\x89PNGpart"
+
+    r.renderer.render_play_changes = AsyncMock(side_effect=render_and_disable_play)
+    r.client.get_player_summaries = AsyncMock(
+        return_value=[_summary("steam-1", game="Hades II", game_id="1145350")]
+    )
+    await r.tasks.run_cycle()
+    r.qq_send.assert_not_awaited()
+
+    # 3. 入库轮询：save() 失败时内存完整回滚，下一轮恢复后仍能正常播报新游戏
+    r.owned_store.merge_baseline("steam-1", ["367520"])
+    r.owned_store.save()
+    r.client.get_owned_games = AsyncMock(
+        return_value=[OwnedGame("367520", "HK"), OwnedGame("1245620", "Elden Ring")]
+    )
+    orig_save = r.owned_store.save
+    monkeypatch.setattr(
+        r.owned_store,
+        "save",
+        lambda: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    await r.tasks.run_owned_games_cycle()
+    r.qq_send.assert_not_awaited()
+    assert r.owned_store.get_known_ids("steam-1") == {"367520"}
+
+    # 恢复落盘后，若渲染入库卡片期间关闭 library 开关，则取消发送
+    monkeypatch.setattr(r.owned_store, "save", orig_save)
+
+    async def render_and_disable_library(_items):
+        r.store.set_enabled(r.refs.qq, "library", False)
+        return b"\x89PNGowned"
+
+    r.renderer.render_owned_games = AsyncMock(side_effect=render_and_disable_library)
+    await r.tasks.run_owned_games_cycle()
+    r.qq_send.assert_not_awaited()
+    assert r.owned_store.get_known_ids("steam-1") == {"367520", "1245620"}
+
+    # 4. 入库轮询拉取期间最后一个场景解绑了该账号：不复活孤立基线
+    r.store.set_enabled(r.refs.qq, "library", True)
+    r.store.bind(r.refs.qq, r.refs.user2, "steam-orphan")
+    assert not r.owned_store.has_baseline("steam-orphan")
+
+    async def owned_with_unbind(sid: str):
+        if sid == "steam-orphan":
+            r.store.unbind(r.refs.qq, r.refs.user2)
+            return [OwnedGame("730", "CS2")]
+        return [OwnedGame("367520", "HK"), OwnedGame("1245620", "Elden Ring")]
+
+    r.client.get_owned_games = AsyncMock(side_effect=owned_with_unbind)
+    await r.tasks.run_owned_games_cycle()
+    assert not r.owned_store.has_baseline("steam-orphan")

@@ -1,92 +1,276 @@
-<div class="profile-page" style="min-height: {{ min_height }}px;">
-  <img class="profile-bg-img" src="{{ background_src }}" alt="" />
+<div class="profile-page {% if has_bg %}profile-page-has-bg{% else %}profile-page-no-bg{% endif %}">
+  <img
+    class="profile-bg-img{% if not has_bg %} profile-bg-dots{% endif %}"
+    src="{{ background_src }}"
+    alt=""
+  />
 
-  <div class="profile-panel" style="background-color: {{ theme.panel_fallback_bg }};">
-    <div class="profile-panel-bg-wrap">
-      <img class="profile-panel-bg-img" src="{{ background_src }}" alt="" />
-    </div>
-
+  <div
+    class="profile-header-bg-texture"
+    style="background-color: {{ theme.grad_bg }}; background-image: radial-gradient(circle at 100% 100%, {{ theme.grad_right }} 0%, rgba(0, 0, 0, 0) 500px), radial-gradient(circle at 0% 100%, {{ theme.grad_left }} 0%, rgba(0, 0, 0, 0) 600px);"
+  >
     <div class="profile-header">
-      {% if avatar_frame_src %}
-      <div class="profile-avatar-slot-decorated">
-        <div class="profile-avatar-box-decorated">
-          <img class="profile-avatar" src="{{ avatar_src }}" alt="" />
+      <div class="profile-header-content">
+        {% if avatar_frame_src %}
+        <div class="profile-avatar-header">
+          <div class="profile-avatar-inner">
+            <img class="profile-avatar-pic" src="{{ avatar_src }}" alt="" />
+          </div>
+          <img class="profile-avatar-frame" src="{{ avatar_frame_src }}" alt="" />
         </div>
-        <img class="profile-steam-frame" src="{{ avatar_frame_src }}" alt="" />
-      </div>
-      {% else %}
-      <div class="profile-avatar-box">
-        <img class="profile-avatar" src="{{ avatar_src }}" alt="" />
-      </div>
-      {% endif %}
+        {% else %}
+        <div
+          class="profile-avatar-header"
+          style="background: {{ avatar_border_bg }};"
+        >
+          <div class="profile-avatar-inner">
+            <img class="profile-avatar-pic" src="{{ avatar_src }}" alt="" />
+          </div>
+        </div>
+        {% endif %}
 
-      <div class="profile-identity">
-        <div class="profile-name">{{ player_name }}</div>
-        <div class="profile-code">好友代码: {{ friend_code }}</div>
-        <div class="profile-desc">{{ description }}</div>
+        <div class="profile-header-center">
+          <div class="profile-persona-name">{{ player_name }}</div>
+          {% if location or flag_src %}
+          <div class="profile-header-subline">
+            {% if flag_src %}
+            <img class="profile-flag" src="{{ flag_src }}" alt="" />
+            {% endif %}
+            {% if location %}
+            <span>{{ location }}</span>
+            {% endif %}
+          </div>
+          {% endif %}
+          {% if description %}
+          <div class="profile-summary">{{ description }}</div>
+          {% endif %}
+        </div>
+
+        <div class="profile-header-badgeinfo">
+          {% if level is not none %}
+          <div class="profile-persona-level">
+            <div
+              class="profile-level-ring"
+              style="border-color: {{ level_ring_color }};"
+            >
+              {{ level }}
+            </div>
+            <span class="profile-level-unit">级</span>
+          </div>
+          {% endif %}
+
+          {% if favorite_badge %}
+          <div class="profile-header-badge">
+            <img
+              class="profile-fav-badge-img"
+              src="{{ favorite_badge.icon_src }}"
+              alt=""
+            />
+            <div class="profile-fav-badge-desc">
+              <div class="profile-fav-badge-name">{{ favorite_badge.name }}</div>
+              {% if favorite_badge.xp %}
+              <div class="profile-fav-badge-xp">{{ favorite_badge.xp }}</div>
+              {% endif %}
+            </div>
+          </div>
+          {% endif %}
+        </div>
       </div>
     </div>
+  </div>
 
-    <div class="profile-activity">
-      <div
-        class="profile-section-head"
-        style="background: linear-gradient(90deg, {{ theme.grad_start }} 0%, {{ theme.grad_end }} 100%);"
-      >
-        <div class="profile-section-title">最新动态</div>
-        {% if recent_2_week_play_time %}
-        <div class="profile-recent-total">{{ recent_2_week_play_time }}</div>
+  <div
+    class="profile-content"
+    style="background-color: {{ theme.grad_bg }}; background-image: radial-gradient(circle at 100% 0%, {{ theme.grad_right }} 0%, rgba(0, 0, 0, 0) 500px), radial-gradient(circle at 0% 0%, {{ theme.grad_left }} 0%, rgba(0, 0, 0, 0) 600px), radial-gradient(circle at 0% 100%, {{ theme.grad_bg_left }} 0%, rgba(0, 0, 0, 0) 600px);"
+  >
+    <div class="profile-content-inner">
+      <div class="profile-leftcol">
+        {% if is_private %}
+        <div class="profile-private-box">此个人资料是私密的。</div>
+        {% else %}
+        <div class="profile-customization">
+          <div
+            class="profile-customization-header"
+            style="background: linear-gradient(90deg, {{ theme.showcase_header_left }} 0%, {{ theme.showcase_header }} 90%);"
+          >
+            <div>最新动态</div>
+            {% if recent_2_week_play_time %}
+            <div class="profile-recent-playtime">{{ recent_2_week_play_time }}</div>
+            {% endif %}
+          </div>
+
+          <div class="profile-customization-block">
+            {% if games %}
+              {% for game in games %}
+              <div class="profile-recent-game">
+                <div class="profile-game-info">
+                  <div class="profile-game-cap">
+                    <img src="{{ game.header_src }}" alt="" />
+                  </div>
+                  <div class="profile-game-name">{{ game.name }}</div>
+                  <div class="profile-game-details">
+                    {% if game.play_time %}
+                    <div>总时数 {{ game.play_time }} 小时</div>
+                    {% endif %}
+                    {% if game.last_played %}
+                    <div>{{ game.last_played }}</div>
+                    {% endif %}
+                  </div>
+                </div>
+
+                {% if game.has_achievements %}
+                <div
+                  class="profile-game-stats"
+                  style="background-color: {{ theme.stats_bg }};"
+                >
+                  <div class="profile-game-achievements">
+                    {% if game.is_perfect %}
+                    <div
+                      class="profile-completion-ribbon"
+                      style="opacity: {{ theme.ribbon_opacity }};"
+                    >
+                      <img src="asset://achievement_trophy.svg" alt="" />
+                    </div>
+                    {% endif %}
+                    <div class="profile-ach-summary-area">
+                      <div class="profile-ach-summary-row">
+                        <span class="profile-ach-summary-text"
+                          >{{ game.total }} 项成就中的 {{ game.completed }} 项</span
+                        >
+                        {% if game.rare_text %}
+                        <span class="profile-num-rare">{{ game.rare_text }}</span>
+                        {% endif %}
+                      </div>
+                      <div class="profile-ach-bar-ctn">
+                        {% if game.percent > 0 %}
+                        <div
+                          class="profile-ach-bar-fill"
+                          style="width: {{ game.percent }}%; background-color: {{ theme.bar_base }};"
+                        ></div>
+                        {% endif %}
+                      </div>
+                    </div>
+
+                    {% if game.achievement_srcs %}
+                    <div class="profile-ach-icons">
+                      {% for src in game.achievement_srcs %}
+                      <div class="profile-game-ach">
+                        <img src="{{ src }}" alt="" />
+                      </div>
+                      {% endfor %}
+                      {% if game.overflow_count > 0 %}
+                      <div class="profile-game-ach profile-ach-plus-more">
+                        +{{ game.overflow_count }}
+                      </div>
+                      {% endif %}
+                    </div>
+                    {% endif %}
+                  </div>
+                </div>
+                {% endif %}
+              </div>
+              {% endfor %}
+            {% else %}
+              <div class="profile-empty">近期暂无公开游戏动态</div>
+            {% endif %}
+          </div>
+        </div>
         {% endif %}
       </div>
 
-      <div class="profile-games-list">
-        {% if games %}
-          {% for game in games %}
-          <div class="profile-game-card">
-            <div class="profile-game-top">
-              <img class="profile-game-capsule" src="{{ game.header_src }}" alt="" />
-              <div class="profile-game-title">{{ game.name }}</div>
-              <div class="profile-game-stats">
-                {% if game.play_time %}
-                <div>总时数 {{ game.play_time }} 小时</div>
-                {% endif %}
-                <div>{{ game.last_played }}</div>
-              </div>
-            </div>
+      <div class="profile-rightcol">
+        <div class="profile-in-game">
+          <div class="profile-in-game-header {{ status_cls }}">
+            {{ status_text }}
+          </div>
+          {% if status_game_name %}
+          <div
+            class="profile-in-game-name{% if status_cls == 'status-ingame' %} status-ingame{% endif %}"
+          >
+            {{ status_game_name }}
+          </div>
+          {% endif %}
+        </div>
 
-            {% if game.has_achievements %}
-            <div class="profile-ach-strip" style="background-color: {{ theme.ach_bg }};">
-              <div class="profile-ach-left">
-                <div class="profile-ach-label">成就进度</div>
-                <div class="profile-ach-count">{{ game.completed }} / {{ game.total }}</div>
-                <div
-                  class="profile-ach-track"
-                  style="background-color: {{ theme.bar_bg }}; border: 1px solid {{ theme.bar_border }};"
-                >
-                  {% if game.percent > 0 %}
-                  <div
-                    class="profile-ach-fill"
-                    style="width: {{ game.percent }}%; background: linear-gradient(180deg, {{ theme.fill_top }} 0%, {{ theme.fill_bot }} 100%);"
-                  ></div>
-                  {% endif %}
-                </div>
-              </div>
+        {% if awards_count or award_srcs %}
+        <div class="profile-sidebar-block">
+          <div class="profile-count-link">
+            <span class="profile-count-label">个人资料奖励</span>
+            {% if awards_count %}
+            <span class="profile-count-total">{{ awards_count }}</span>
+            {% endif %}
+          </div>
+          {% if award_srcs %}
+          <div class="profile-sidebar-icons">
+            {% for src in award_srcs %}
+            <img class="profile-award-icon" src="{{ src }}" alt="" />
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        {% endif %}
 
-              {% if game.achievement_srcs %}
-              <div class="profile-ach-icons">
-                {% for src in game.achievement_srcs %}
-                <img class="profile-ach-icon" src="{{ src }}" alt="" />
-                {% endfor %}
-                {% if game.overflow_count > 0 %}
-                <div class="profile-ach-more">+{{ game.overflow_count }}</div>
-                {% endif %}
+        {% if badges_count or badge_srcs %}
+        <div class="profile-sidebar-block">
+          <div class="profile-count-link">
+            <span class="profile-count-label">徽章</span>
+            {% if badges_count %}
+            <span class="profile-count-total">{{ badges_count }}</span>
+            {% endif %}
+          </div>
+          {% if badge_srcs %}
+          <div class="profile-sidebar-icons">
+            {% for src in badge_srcs %}
+            <img class="profile-rbadge-icon" src="{{ src }}" alt="" />
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        {% endif %}
+
+        {% if count_links %}
+        <div class="profile-item-links">
+          {% for item in count_links %}
+          <div class="profile-count-link">
+            <span class="profile-count-label">{{ item.label }}</span>
+            <span class="profile-count-total"
+              >{% if item.count %}{{ item.count }}{% else %}&nbsp;{% endif %}</span
+            >
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+
+        {% if groups_count or primary_group %}
+        <div class="profile-group-links">
+          <div class="profile-count-link">
+            <span class="profile-count-label">组</span>
+            {% if groups_count %}
+            <span class="profile-count-total">{{ groups_count }}</span>
+            {% endif %}
+          </div>
+          {% if primary_group %}
+          <div class="profile-primary-group">
+            {% if primary_group.avatar_src %}
+            <img
+              class="profile-primary-group-avatar"
+              src="{{ primary_group.avatar_src }}"
+              alt=""
+            />
+            {% endif %}
+            <div class="profile-primary-group-info">
+              <div class="profile-primary-group-name">
+                {{ primary_group.name }}
+              </div>
+              {% if primary_group.member_count %}
+              <div class="profile-primary-group-members">
+                {{ primary_group.member_count }}
               </div>
               {% endif %}
             </div>
-            {% endif %}
           </div>
-          {% endfor %}
-        {% else %}
-          <div class="profile-empty">近期暂无公开游戏动态</div>
+          {% endif %}
+        </div>
         {% endif %}
       </div>
     </div>

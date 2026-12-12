@@ -13,7 +13,16 @@
 
   {% if sections %}
     {% for section in sections %}
-    <div class="section{% if loop.last %} section-last{% endif %}">
+    <div class="section{% if section.collapsed %} section-collapsed{% endif %}{% if not loop.first %}{% if section.kind == 'online' %} section-divider-blue{% else %} section-divider{% endif %}{% endif %}">
+      {% if section.collapsed %}
+      <div class="section-collapsed-bar">
+        <span class="section-plus">+</span>
+        <div class="section-title">{{ section.title }}</div>
+        {% if section.count_text %}
+        <div class="section-count">{{ section.count_text }}</div>
+        {% endif %}
+      </div>
+      {% else %}
       <div class="section-header">
         <div class="section-title">{{ section.title }}</div>
         {% if section.count_text %}
@@ -21,33 +30,45 @@
         {% endif %}
       </div>
       {% for row in section.rows %}
-      <div class="friend-row{% if row.gaming_layout %} friend-row-gaming{% else %} friend-row-regular{% endif %}">
+      <div class="friend-row{% if row.gaming_layout %} friend-row-gaming{% if row.has_rich_presence %} friend-row-gaming-rich{% endif %}{% else %} friend-row-regular{% endif %}">
         {% if row.gaming_layout and row.game_icon_src %}
-        <img class="game-icon" src="{{ row.game_icon_src }}" alt="" />
+        <img class="game-icon{% if row.has_rich_presence %} game-icon-rich{% endif %}" src="{{ row.game_icon_src }}" alt="" />
         {% endif %}
 
-        <div class="avatar-slot{% if row.gaming_layout %} avatar-slot-gaming{% else %} avatar-slot-regular{% endif %}">
+        {% if row.accent_bar_class %}
+          {% if row.accent_bar_dashed %}
+          <div class="accent-bar accent-bar-dashed {% if row.gaming_layout %}accent-bar-pos-gaming{% if row.has_rich_presence %} accent-bar-pos-gaming-rich{% endif %}{% else %}accent-bar-pos-regular{% endif %}">
+            {% for _ in range(8) %}
+            <div class="accent-bar-dash {{ row.accent_bar_class }}"></div>
+            {% endfor %}
+          </div>
+          {% else %}
+          <div class="accent-bar {% if row.gaming_layout %}accent-bar-pos-gaming{% if row.has_rich_presence %} accent-bar-pos-gaming-rich{% endif %}{% else %}accent-bar-pos-regular{% endif %} {{ row.accent_bar_class }}"></div>
+          {% endif %}
+        {% endif %}
+
+        <div class="avatar-slot{% if row.gaming_layout %} avatar-slot-gaming{% if row.has_rich_presence %} avatar-slot-gaming-rich{% endif %}{% else %} avatar-slot-regular{% endif %}">
           <img class="avatar-img" src="{{ row.avatar_src }}" alt="" />
           {% if row.avatar_frame_src %}
           <img class="avatar-frame" src="{{ row.avatar_frame_src }}" alt="" />
           {% endif %}
         </div>
 
-        {% if row.gaming_layout %}
-        <div class="accent-bar-gaming"></div>
-        {% endif %}
-
-        <div class="friend-text{% if row.gaming_layout %} friend-text-gaming{% else %} friend-text-regular{% endif %}">
+        <div class="friend-text{% if row.gaming_layout %} friend-text-gaming{% if row.has_rich_presence %} friend-text-gaming-rich{% endif %}{% else %} friend-text-regular{% endif %}">
           <div class="friend-name-row">
             <div class="friend-name {% if row.gaming_layout %}friend-name-gaming{% else %}friend-name-regular{% endif %} {{ row.name_class }}">{{ row.display_name }}</div>
             {% if row.badge_src %}
-            <img class="badge-icon" src="{{ row.badge_src }}" alt="" />
+            <img class="badge-icon{% if row.badge_away %} badge-icon-away{% endif %}" src="{{ row.badge_src }}" alt="" />
             {% endif %}
           </div>
           <div class="friend-detail {% if row.gaming_layout %}friend-detail-gaming{% else %}friend-detail-regular{% endif %} {{ row.detail_class }}">{{ row.detail_text }}</div>
+          {% if row.rich_presence %}
+          <div class="friend-rich-presence">{{ row.rich_presence }}</div>
+          {% endif %}
         </div>
       </div>
       {% endfor %}
+      {% endif %}
     </div>
     {% endfor %}
   {% else %}

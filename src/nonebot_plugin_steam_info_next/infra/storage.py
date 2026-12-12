@@ -206,7 +206,7 @@ class SceneStore:
         return sorted({r.steam_id for r in config.binds}) if config else []
 
     def has_steam_id_anywhere(self, steam_id: str) -> bool:
-        """检查指定 Steam ID 是否仍被任意场景绑定或监听。"""
+        """检查指定 Steam ID 是否仍被任意场景绑定。"""
         return any(
             record.steam_id == steam_id
             for config in self.data.scenes.values()
@@ -311,6 +311,18 @@ class OwnedGamesStore:
     def save(self) -> None:
         """通过临时文件原子替换保存已拥有游戏基线。"""
         _atomic_write_json(self._path, self.data)
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """在修改期间保护内存基线，有变更时原子落盘，异常时回滚至调用前快照。"""
+        snapshot = msgspec.json.encode(self.data)
+        try:
+            yield
+            if msgspec.json.encode(self.data) != snapshot:
+                self.save()
+        except Exception:
+            self.data = msgspec.json.decode(snapshot, type=OwnedGamesDataStore)
+            raise
 
     def has_baseline(self, steam_id: str) -> bool:
         return steam_id in self.data.owned

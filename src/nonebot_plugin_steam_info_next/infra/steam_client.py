@@ -23,10 +23,14 @@ from nonebot.log import logger
 
 from ..models import (
     AchievementItem,
+    InGamePresence,
     OwnedGame,
     PlayerProfile,
     PlayerSummary,
     PriceHistoryPoint,
+    ProfileBadge,
+    ProfileCountLink,
+    ProfilePrimaryGroup,
     RecentGame,
     StoreAppInfo,
     StoreGameDetail,
@@ -67,6 +71,10 @@ STEAM_GAME_HEADER_URL = (
 )
 STEAM_STORE_ASSET_BASE_URL = "https://shared.fastly.steamstatic.com/store_item_assets/"
 STEAM_COMMUNITY_ICON_URL = "https://shared.fastly.steamstatic.com/community_assets/images/apps/{app_id}/{icon_file}"
+STEAM_MINIPROFILE_URL = "https://steamcommunity.com/miniprofile/{account_id}/json"
+_MINIPROFILE_HEADERS = {"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
+_MINIPROFILE_TTL = 30.0
+_MINIPROFILE_FAIL_TTL = 15.0
 _NONE_CACHE_SUFFIX = "none"
 _GAME_CACHE_TTL_MULTIPLIER = 30
 _STORE_INFO_TTL = 3600.0
@@ -101,6 +109,7 @@ _BG_IMAGE_URL_RE = re.compile(
 _ACH_ZH_RE = re.compile(r"(\d[\d,]*)\s*[项項]成就中的\s*(\d[\d,]*)\s*[项項]")
 _ACH_EN_RE = re.compile(r"(\d[\d,]*)\s+of\s+(\d[\d,]*)", re.IGNORECASE)
 _ACH_SLASH_RE = re.compile(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)")
+_APP_ID_IN_URL_RE = re.compile(r"/(?:app|apps)/(\d+)(?:/|\?|$)")
 
 
 def _url_digest(url: str) -> str:
@@ -330,9 +339,16 @@ def _parse_store_asset_manifest(app_id: str, raw_assets: object) -> _StoreAssetM
 
 
 def _parse_player_summary(raw: dict[str, Any]) -> PlayerSummary | None:
-    """将单条 Steam Web API 玩家字典解析为强类型 PlayerSummary。"""
+    """将单条 Steam Web API 玩家字典解析为强类型 PlayerSummary；关键字段异常时返回 None。"""
     steam_id = raw.get("steamid")
     if not isinstance(steam_id, str) or not steam_id:
+        return None
+    raw_state = raw.get("personastate")
+    if raw_state is None:
+        persona_state = 0
+    elif isinstance(raw_state, int) and not isinstance(raw_state, bool):
+        persona_state = raw_state
+    else:
         return None
     last_logoff = raw.get("lastlogoff")
     game_name = raw.get("gameextrainfo")
@@ -342,24 +358,291 @@ def _parse_player_summary(raw: dict[str, Any]) -> PlayerSummary | None:
         persona_name=str(raw.get("personaname") or steam_id),
         avatar_full=str(raw.get("avatarfull") or ""),
         avatar_hash=str(raw.get("avatarhash") or ""),
-        persona_state=int(raw.get("personastate") or 0),
-        last_logoff=int(last_logoff) if isinstance(last_logoff, int) else None,
+        persona_state=persona_state,
+        last_logoff=(
+            int(last_logoff)
+            if isinstance(last_logoff, int) and not isinstance(last_logoff, bool)
+            else None
+        ),
         game_name=str(game_name) if isinstance(game_name, str) and game_name else None,
         game_id=str(game_id) if isinstance(game_id, str) and game_id else None,
     )
 
 
+def _extract_miniprofile_app_id(payload: dict[str, Any] | None) -> str | None:
+    """从 miniprofile JSON 的 in_game.logo URL 提取正整数 AppID（非 Steam 游戏或缺失返回 None）。"""
+    if not isinstance(payload, dict):
+        return None
+    in_game = payload.get("in_game")
+    if not isinstance(in_game, dict) or in_game.get("is_non_steam") is True:
+        return None
+    logo = in_game.get("logo")
+    if not isinstance(logo, str):
+        return None
+    match = _APP_ID_IN_URL_RE.search(logo)
+    if match is None:
+        return None
+    digits = match.group(1).lstrip("0")
+    return digits if digits and len(digits) <= 10 else None
+
+
+_PROFILE_TITLE_RE = re.compile(
+    r"<title>\s*Steam\s+(?:社区|Community)\s*::\s*(.*?)\s*</title>", re.IGNORECASE
+)
+_PROFILE_ERROR_TITLES = frozenset({"错误", "error"})
+
+
+def _is_http_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned.startswith(("http://", "https://")) else None
+
+
+def _extract_profile_name(soup: BeautifulSoup, html: str) -> str | None:
+    """提取 Steam 个人主页玩家昵称；遇到错误页或缺少有效资料时返回 None。"""
+    persona = soup.find("span", class_="actual_persona_name")
+    if isinstance(persona, Tag):
+        name = persona.get_text(" ", strip=True)
+        if name:
+            return name
+
+    if soup.find("div", class_="error_ctn") is not None:
+        return None
+    if (
+        soup.find("div", id="message") is not None
+        and soup.find("div", class_="profile_summary") is None
+        and soup.find("div", class_="profile_header") is None
+    ):
+        return None
+
+    title_match = _PROFILE_TITLE_RE.search(html)
+    if title_match is None:
+        return None
+    name = unescape(title_match.group(1)).strip()
+    if not name or name.casefold() in _PROFILE_ERROR_TITLES:
+        return None
+    return name
+
+
+def _extract_profile_theme(soup: BeautifulSoup) -> str:
+    """从 <body> 的 class 列表提取 Steam 官方主题名（如 MidnightTheme）。"""
+    body = soup.find("body")
+    if isinstance(body, Tag):
+        classes = body.get("class")
+        if isinstance(classes, list):
+            for cls in classes:
+                if isinstance(cls, str) and cls.endswith("Theme"):
+                    return cls
+    return "DefaultTheme"
+
+
+def _extract_profile_avatar_url(soup: BeautifulSoup, html: str) -> str | None:
+    """提取个人主页高清头像 URL，兼容 <link rel=image_src> 与 <picture srcset>。"""
+    if av_match := re.search(r'<link rel="image_src" href="(.*?)"', html):
+        if url := _is_http_url(av_match.group(1)):
+            return url
+    avatar_box = soup.find("div", class_="playerAvatar")
+    if isinstance(avatar_box, Tag):
+        for img in avatar_box.find_all("img"):
+            if not isinstance(img, Tag):
+                continue
+            if img.find_parent("div", class_="profile_avatar_frame") is not None:
+                continue
+            if url := _is_http_url(img.get("src")):
+                return url
+            srcset = str(img.get("srcset") or "").strip()
+            if srcset:
+                candidate = srcset.split(",", 1)[0].strip().split()[0]
+                if url := _is_http_url(candidate):
+                    return url
+    return None
+
+
+def _extract_profile_location(soup: BeautifulSoup) -> tuple[str | None, str | None]:
+    """提取个人主页昵称下方的地区文本与国旗图标 URL。"""
+    container = soup.find("div", class_="header_real_name")
+    if not isinstance(container, Tag):
+        return None, None
+    flag_url: str | None = None
+    flag_el = container.find("img", class_="profile_flag")
+    if isinstance(flag_el, Tag):
+        flag_url = _is_http_url(flag_el.get("src"))
+
+    loc_el = container.find("div", class_="header_location")
+    loc_text = " ".join(loc_el.get_text(" ", strip=True).split()) if loc_el else ""
+    bdi_el = container.find("bdi")
+    real_name = " ".join(bdi_el.get_text(" ", strip=True).split()) if bdi_el else ""
+    if real_name and loc_text:
+        return f"{real_name} · {loc_text}", flag_url
+    return (loc_text or real_name or None), flag_url
+
+
+def _extract_profile_level(soup: BeautifulSoup) -> int | None:
+    """提取 Steam 个人主页等级数字。"""
+    level_el = soup.find("span", class_="friendPlayerLevelNum")
+    if not isinstance(level_el, Tag):
+        return None
+    raw = level_el.get_text(strip=True).replace(",", "")
+    return int(raw) if raw.isascii() and raw.isdecimal() else None
+
+
+def _extract_favorite_badge_spec(soup: BeautifulSoup) -> tuple[str, str, str] | None:
+    """提取顶部最喜爱徽章的 (名称, 经验值文案, 图标 URL)。"""
+    badge_el = soup.find("div", class_="profile_header_badge")
+    if not isinstance(badge_el, Tag):
+        return None
+    img_el = badge_el.find("img")
+    icon_url = _is_http_url(img_el.get("src")) if isinstance(img_el, Tag) else None
+    name_el = badge_el.find("div", class_="name")
+    xp_el = badge_el.find("div", class_="xp")
+    name = name_el.get_text(" ", strip=True) if isinstance(name_el, Tag) else ""
+    xp = xp_el.get_text(" ", strip=True) if isinstance(xp_el, Tag) else ""
+    if not name or icon_url is None:
+        return None
+    return name, xp, icon_url
+
+
+def _extract_profile_status(
+    soup: BeautifulSoup,
+) -> tuple[Literal["online", "in-game", "offline"], str, str | None]:
+    """提取右侧栏在线/游戏中/离线状态及附带的游戏名或上次在线说明。"""
+    status_el = soup.find("div", class_="profile_in_game")
+    if not isinstance(status_el, Tag):
+        return "offline", "当前离线", None
+    classes = status_el.get("class")
+    class_set = set(classes) if isinstance(classes, list) else set()
+    if "in-game" in class_set:
+        kind: Literal["online", "in-game", "offline"] = "in-game"
+        default_text = "当前游戏中"
+    elif "online" in class_set:
+        kind = "online"
+        default_text = "当前在线"
+    else:
+        kind = "offline"
+        default_text = "当前离线"
+    header_el = status_el.find("div", class_="profile_in_game_header")
+    status_text = (
+        header_el.get_text(" ", strip=True) if isinstance(header_el, Tag) else ""
+    ) or default_text
+    name_el = status_el.find("div", class_="profile_in_game_name")
+    sub_text = (
+        name_el.get_text(" ", strip=True) if isinstance(name_el, Tag) else ""
+    ) or None
+    return kind, status_text, sub_text
+
+
+def _extract_count_total(container: Tag) -> str | None:
+    total_el = container.find("span", class_="profile_count_link_total")
+    if not isinstance(total_el, Tag):
+        return None
+    text = total_el.get_text(" ", strip=True).replace("\xa0", "").strip()
+    return text or None
+
+
+def _extract_profile_sidebar_specs(
+    soup: BeautifulSoup,
+) -> tuple[
+    str | None,
+    list[str],
+    str | None,
+    list[str],
+    list[ProfileCountLink],
+    str | None,
+    tuple[str, str, str | None] | None,
+]:
+    """提取右侧栏个人资料奖励、徽章、统计项与主群组规格。"""
+    awards_count: str | None = None
+    award_urls: list[str] = []
+    awards_el = soup.find("div", class_="profile_awards")
+    if isinstance(awards_el, Tag):
+        awards_count = _extract_count_total(awards_el)
+        for img in awards_el.find_all("img"):
+            if not isinstance(img, Tag):
+                continue
+            if url := _is_http_url(img.get("src")):
+                award_urls.append(url)
+                if len(award_urls) >= 4:
+                    break
+
+    badges_count: str | None = None
+    badge_urls: list[str] = []
+    badges_el = soup.find("div", class_="profile_badges")
+    if isinstance(badges_el, Tag):
+        badges_count = _extract_count_total(badges_el)
+        for badge_box in badges_el.find_all("div", class_="profile_badges_badge"):
+            if not isinstance(badge_box, Tag):
+                continue
+            img = badge_box.find("img")
+            if isinstance(img, Tag) and (url := _is_http_url(img.get("src"))):
+                badge_urls.append(url)
+                if len(badge_urls) >= 4:
+                    break
+
+    count_links: list[ProfileCountLink] = []
+    items_el = soup.find("div", class_="profile_item_links")
+    if isinstance(items_el, Tag):
+        for link_el in items_el.find_all("div", class_="profile_count_link"):
+            if not isinstance(link_el, Tag):
+                continue
+            label_el = link_el.find("span", class_="count_link_label")
+            label = (
+                label_el.get_text(" ", strip=True) if isinstance(label_el, Tag) else ""
+            )
+            if not label:
+                continue
+            count_links.append(
+                ProfileCountLink(label=label, count=_extract_count_total(link_el))
+            )
+
+    groups_count: str | None = None
+    primary_group_spec: tuple[str, str, str | None] | None = None
+    groups_el = soup.find("div", class_="profile_group_links")
+    if isinstance(groups_el, Tag):
+        groups_count = _extract_count_total(groups_el)
+        primary_el = groups_el.find("div", class_="profile_primary_group")
+        if isinstance(primary_el, Tag):
+            name_el = primary_el.find("a", class_="whiteLink")
+            members_el = primary_el.find("div", class_="profile_group_membercount")
+            avatar_el = primary_el.find("div", class_="profile_group_avatar")
+            img_el = avatar_el.find("img") if isinstance(avatar_el, Tag) else None
+            group_name = (
+                name_el.get_text(" ", strip=True) if isinstance(name_el, Tag) else ""
+            )
+            member_count = (
+                members_el.get_text(" ", strip=True)
+                if isinstance(members_el, Tag)
+                else ""
+            )
+            avatar_url = (
+                _is_http_url(img_el.get("src")) if isinstance(img_el, Tag) else None
+            )
+            if group_name:
+                primary_group_spec = (group_name, member_count, avatar_url)
+
+    return (
+        awards_count,
+        award_urls,
+        badges_count,
+        badge_urls,
+        count_links,
+        groups_count,
+        primary_group_spec,
+    )
+
+
 def _extract_profile_description(html: str) -> str:
     match = re.search(
-        r'<div class="profile_summary">(.*?)</div>', html, re.DOTALL | re.MULTILINE
+        r'<div class="profile_summary[^"]*">(.*?)</div>',
+        html,
+        re.DOTALL | re.MULTILINE,
     )
     if match is None:
-        return "No information given."
+        return ""
     text = re.sub(r"<br\s*/?>", "\n", match.group(1))
     text = text.replace("\t", "")
     text = re.sub(r"ː.*?ː", "", text)
-    text = unescape(re.sub(r"<.*?>", "", text)).strip()
-    return text or "No information given."
+    return unescape(re.sub(r"<.*?>", "", text)).strip()
 
 
 def _extract_profile_background_url(soup: BeautifulSoup, html: str) -> str | None:
@@ -595,6 +878,12 @@ class SteamAPIClient:
             maxsize=512
         )
         self._wiki_search_cache: _TTLCache[str, str | None] = _TTLCache(maxsize=512)
+        self._miniprofile_cache: _TTLCache[
+            str, tuple[dict[str, Any] | None, str | None]
+        ] = _TTLCache(maxsize=512)
+        self._miniprofile_inflight: dict[
+            str, tuple[asyncio.Future[dict[str, Any] | None], str | None]
+        ] = {}
         self._default_avatar = (ICONS_DIR / "unknown_avatar.jpg").read_bytes()
         self._default_achievement = (
             ICONS_DIR / "default_achievement_image.png"
@@ -641,7 +930,10 @@ class SteamAPIClient:
             logger.warning("所有 Steam API Key 均未能获取玩家信息")
             return []
 
-        raw_players = payload.get("response", {}).get("players", [])
+        response_body = payload.get("response")
+        if not isinstance(response_body, dict):
+            return []
+        raw_players = response_body.get("players", [])
         if not isinstance(raw_players, list):
             return []
         result: list[PlayerSummary] = []
@@ -1577,12 +1869,11 @@ class SteamAPIClient:
             if initial_price is None and initial_price_cents is not None:
                 initial_price = f"¥{initial_price_cents / 100:.2f}"
 
-        langs = (
-            str(appdetails.get("supported_languages") or "")
-            if appdetails is not None
-            else ""
-        )
-        supports_schinese = "简体中文" in langs or "Simplified Chinese" in langs
+        supports_schinese: bool | None = None
+        if appdetails is not None:
+            langs = str(appdetails.get("supported_languages") or "")
+            if langs.strip():
+                supports_schinese = "简体中文" in langs or "Simplified Chinese" in langs
         features = (
             _extract_store_features(appdetails.get("categories"))
             if appdetails is not None
@@ -1669,6 +1960,115 @@ class SteamAPIClient:
             cache_file=self._cache_path(f"scene_avatar_{digest}.img"),
         )
 
+    async def _fetch_miniprofile_json(
+        self, steam_id: str, *, expected_game_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """拉取玩家 Steam 社区 miniprofile JSON（含头像框与 Rich Presence），附短 TTL 缓存与并发去重。
+
+        传入 ``expected_game_id`` 时，若缓存或进行中请求对应的游戏 ID 不同（或先前为空闲态），
+        会自动绕过旧结果并重新拉取，避免切换游戏后 30 秒内混用旧游戏名称与详细状态。
+        """
+        cached = self._miniprofile_cache.get(steam_id)
+        if not isinstance(cached, _MissingType):
+            cached_payload, cached_game_id = cached
+            if (
+                expected_game_id is None
+                or cached_payload is None
+                or cached_game_id == expected_game_id
+            ):
+                return cached_payload
+
+        inflight = self._miniprofile_inflight.get(steam_id)
+        if inflight is not None:
+            future, inflight_game_id = inflight
+            if expected_game_id is None or inflight_game_id in (None, expected_game_id):
+                return await asyncio.shield(future)
+
+        try:
+            account_id = int(steam_id) - STEAM_ID_OFFSET
+        except ValueError:
+            return None
+        if account_id <= 0:
+            return None
+
+        future: asyncio.Future[dict[str, Any] | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+        entry = (future, expected_game_id)
+        self._miniprofile_inflight[steam_id] = entry
+        payload: dict[str, Any] | None = None
+        completed = False
+        try:
+            async with self._asset_semaphore:
+                response = await self._get_http().get(
+                    STEAM_MINIPROFILE_URL.format(account_id=account_id),
+                    headers=_MINIPROFILE_HEADERS,
+                )
+            if response.status_code == 200:
+                raw = response.json()
+                if isinstance(raw, dict):
+                    payload = raw
+            completed = True
+        except Exception as exc:
+            logger.debug(f"获取 Steam 用户 {steam_id} miniprofile 失败: {exc!r}")
+            completed = True
+        finally:
+            if self._miniprofile_inflight.get(steam_id) is entry:
+                self._miniprofile_inflight.pop(steam_id, None)
+            if completed:
+                ttl = _MINIPROFILE_TTL if payload is not None else _MINIPROFILE_FAIL_TTL
+                observed = _extract_miniprofile_app_id(payload)
+                in_game = payload.get("in_game") if isinstance(payload, dict) else None
+                has_steam_game = (
+                    isinstance(in_game, dict)
+                    and in_game.get("is_non_steam") is not True
+                )
+                cached_tag = (
+                    observed
+                    if observed is not None
+                    else (expected_game_id if has_steam_game else None)
+                )
+                self._miniprofile_cache.set(steam_id, (payload, cached_tag), ttl)
+            if not future.done():
+                future.set_result(payload)
+
+        return payload
+
+    async def fetch_in_game_presence(
+        self, steam_id: str, *, expected_game_id: str | None = None
+    ) -> InGamePresence:
+        """从 Steam 社区 miniprofile 提取游戏官方中文名与 Rich Presence 详细状态，失败或游戏不匹配时返回空结构。"""
+        cleaned_game_id = (
+            expected_game_id.strip().lstrip("0") or None
+            if expected_game_id is not None
+            else None
+        )
+        payload = await self._fetch_miniprofile_json(
+            steam_id, expected_game_id=cleaned_game_id
+        )
+        if payload is None:
+            return InGamePresence()
+        in_game = payload.get("in_game")
+        if not isinstance(in_game, dict):
+            return InGamePresence()
+
+        actual_app_id = _extract_miniprofile_app_id(payload)
+        if cleaned_game_id is not None and (
+            in_game.get("is_non_steam") is True
+            or (actual_app_id is not None and actual_app_id != cleaned_game_id)
+        ):
+            return InGamePresence()
+
+        raw_name = in_game.get("name")
+        game_name = (
+            " ".join(raw_name.split()) or None if isinstance(raw_name, str) else None
+        )
+        raw_rp = in_game.get("rich_presence")
+        rich_presence = (
+            " ".join(raw_rp.split()) or None if isinstance(raw_rp, str) else None
+        )
+        return InGamePresence(game_name=game_name, rich_presence=rich_presence)
+
     async def fetch_avatar_frame(self, steam_id: str) -> bytes | None:
         """获取玩家 Steam 头像框字节；无头像框时写入空标记缓存，均受 TTL 约束。"""
         cache_file = self._cache_path(f"avatar_frame_{steam_id}.img")
@@ -1682,23 +2082,11 @@ class SteamAPIClient:
         ):
             return None
 
-        account_id = int(steam_id) - STEAM_ID_OFFSET
-        if account_id <= 0:
+        payload = await self._fetch_miniprofile_json(steam_id)
+        if payload is None:
             return None
 
-        try:
-            async with self._asset_semaphore:
-                response = await self._get_http().get(
-                    f"https://steamcommunity.com/miniprofile/{account_id}/json"
-                )
-            if response.status_code != 200:
-                return None
-            payload = response.json()
-        except Exception as exc:
-            logger.debug(f"获取 Steam 用户 {steam_id} 头像框元数据失败: {exc!r}")
-            return None
-
-        frame_url = payload.get("avatar_frame") if isinstance(payload, dict) else None
+        frame_url = payload.get("avatar_frame")
         if not isinstance(frame_url, str) or not frame_url:
             if none_marker is not None:
                 await self._write_cache_bytes(none_marker, b"")
@@ -1834,14 +2222,8 @@ class SteamAPIClient:
             await self._write_cache_bytes(none_marker, b"")
         return None
 
-    async def get_player_profile(self, steam_id: str) -> PlayerProfile:
-        """抓取并解析 Steam 个人主页资料与近期游戏数据。"""
-        fallback = PlayerProfile(
-            player_name="Unknown",
-            description="No information given.",
-            avatar=self._default_avatar,
-        )
-
+    async def get_player_profile(self, steam_id: str) -> PlayerProfile | None:
+        """抓取并解析 Steam 公开个人主页；请求失败或无效页面返回 None，专属素材不落盘缓存。"""
         utc_offset = datetime.now(UTC).astimezone().utcoffset()
         utc_offset_seconds = int(utc_offset.total_seconds()) if utc_offset else 0
         headers = {
@@ -1858,132 +2240,142 @@ class SteamAPIClient:
                 logger.warning(
                     f"抓取 Steam 主页 {steam_id} 失败，状态码 {response.status_code}"
                 )
-                return fallback
+                return None
             html = response.text
         except httpx.RequestError as exc:
             logger.warning(f"抓取 Steam 主页 {steam_id} 网络异常: {exc!r}")
-            return fallback
+            return None
 
-        title_match = re.search(r"<title>Steam 社区 :: (.*?)</title>", html)
-        player_name = unescape(title_match.group(1)) if title_match else "Unknown"
-        description = _extract_profile_description(html)
         soup = BeautifulSoup(html, "html.parser")
+        player_name = _extract_profile_name(soup, html)
+        if player_name is None:
+            logger.warning(f"Steam 主页 {steam_id} 缺少有效玩家资料，放弃渲染")
+            return None
+
+        description = _extract_profile_description(html)
+        theme_id = _extract_profile_theme(soup)
+        location, flag_url = _extract_profile_location(soup)
+        level = _extract_profile_level(soup)
+        fav_badge_spec = _extract_favorite_badge_spec(soup)
+        status_kind, status_text, status_game_name = _extract_profile_status(soup)
+        (
+            awards_count,
+            award_urls,
+            badges_count,
+            badge_urls,
+            count_links,
+            groups_count,
+            primary_group_spec,
+        ) = _extract_profile_sidebar_specs(soup)
+        is_private = soup.find("div", class_="profile_private_info") is not None
 
         bg_url = _extract_profile_background_url(soup, html)
-        av_match = re.search(r'<link rel="image_src" href="(.*?)"', html)
-        av_url = av_match.group(1) if av_match else None
+        av_url = _extract_profile_avatar_url(soup, html)
         frame_url = _extract_profile_avatar_frame_url(soup)
-
-        async def _load_background() -> bytes | None:
-            if not bg_url:
-                return None
-            return await self._fetch_optional(
-                bg_url,
-                cache_file=self._cache_path(
-                    f"background_{steam_id}_{_url_digest(bg_url)}.jpg"
-                ),
-            )
-
-        async def _load_avatar() -> bytes:
-            if not av_url:
-                return self._default_avatar
-            return await self._fetch_cached(
-                av_url,
-                self._default_avatar,
-                cache_file=self._cache_path(
-                    f"profile_avatar_{steam_id}_{_url_digest(av_url)}.jpg"
-                ),
-            )
-
-        async def _load_avatar_frame() -> bytes | None:
-            if not frame_url:
-                return None
-            return await self._fetch_optional(
-                frame_url,
-                cache_file=self._cache_path(
-                    f"profile_frame_{steam_id}_{_url_digest(frame_url)}.img"
-                ),
-            )
 
         play_time_match = re.search(
             r'<div class="recentgame_quicklinks recentgame_recentplaytime">\s*<div>(.*?)</div>',
             html,
         )
-        recent_2_week = play_time_match.group(1) if play_time_match else None
+        recent_2_week = play_time_match.group(1).strip() if play_time_match else None
 
-        background, avatar, avatar_frame, games = await asyncio.gather(
-            _load_background(),
-            _load_avatar(),
-            _load_avatar_frame(),
-            self._parse_recent_games(soup),
-        )
+        # steam info 为低频手动指令，专属图片全部直接内存拉取（cache_file=None）不落盘。
+        async def _load_optional(url: str | None) -> bytes | None:
+            return await self._fetch_optional(url) if url else None
+
+        async def _load_avatar() -> bytes:
+            if not av_url:
+                return self._default_avatar
+            return await self._fetch_cached(av_url, self._default_avatar)
+
+        async def _load_fav_badge() -> ProfileBadge | None:
+            if fav_badge_spec is None:
+                return None
+            name, xp, icon_url = fav_badge_spec
+            icon = await self._fetch_optional(icon_url)
+            return ProfileBadge(name=name, xp=xp, icon=icon) if icon else None
+
+        async def _load_icon_list(urls: Sequence[str]) -> list[bytes]:
+            if not urls:
+                return []
+            fetched = await asyncio.gather(*(self._fetch_optional(u) for u in urls))
+            return [img for img in fetched if img is not None]
+
+        async def _load_primary_group() -> ProfilePrimaryGroup | None:
+            if primary_group_spec is None:
+                return None
+            name, member_count, avatar_url = primary_group_spec
+            avatar_bytes = await _load_optional(avatar_url)
+            return ProfilePrimaryGroup(
+                name=name, member_count=member_count, avatar=avatar_bytes
+            )
+
+        async with asyncio.TaskGroup() as tg:
+            t_background = tg.create_task(_load_optional(bg_url))
+            t_avatar = tg.create_task(_load_avatar())
+            t_avatar_frame = tg.create_task(_load_optional(frame_url))
+            t_flag_image = tg.create_task(_load_optional(flag_url))
+            t_favorite_badge = tg.create_task(_load_fav_badge())
+            t_award_icons = tg.create_task(_load_icon_list(award_urls))
+            t_badge_icons = tg.create_task(_load_icon_list(badge_urls))
+            t_primary_group = tg.create_task(_load_primary_group())
+            t_games = tg.create_task(self._parse_recent_games(soup))
 
         return PlayerProfile(
             player_name=player_name,
             description=description,
-            avatar=avatar,
-            avatar_frame=avatar_frame,
-            background=background,
+            avatar=t_avatar.result(),
+            avatar_frame=t_avatar_frame.result(),
+            background=t_background.result(),
+            theme_id=theme_id,
+            location=location,
+            flag_image=t_flag_image.result(),
+            level=level,
+            favorite_badge=t_favorite_badge.result(),
+            status_kind=status_kind,
+            status_text=status_text,
+            status_game_name=status_game_name,
+            awards_count=awards_count,
+            award_icons=t_award_icons.result(),
+            badges_count=badges_count,
+            badge_icons=t_badge_icons.result(),
+            count_links=count_links,
+            groups_count=groups_count,
+            primary_group=t_primary_group.result(),
             recent_2_week_play_time=recent_2_week,
-            games=games,
+            games=t_games.result(),
+            is_private=is_private,
         )
 
     async def _parse_recent_games(self, soup: BeautifulSoup) -> list[RecentGame]:
-        """解析个人主页 HTML 中的近期游玩列表并并发缓存封面与成就图标。"""
-        games: list[RecentGame] = []
+        """解析个人主页 HTML 中的近期游玩列表并并发内存拉取胶囊封面与成就图标。"""
+        game_tags = [
+            tag
+            for tag in soup.find_all("div", class_="recent_game")
+            if isinstance(tag, Tag)
+        ][:3]
+        if not game_tags:
+            return []
 
-        for game in soup.find_all("div", class_="recent_game"):
-            if not isinstance(game, Tag):
-                continue
+        async def _parse_one(game: Tag) -> RecentGame:
             name_el = game.find("div", class_="game_name")
-            game_name = name_el.text.strip() if name_el else ""
+            game_name = name_el.get_text(" ", strip=True) if name_el else ""
             capsule_el = game.find("img", class_="game_capsule")
             image_url = (
-                str(capsule_el["src"])
-                if isinstance(capsule_el, Tag) and capsule_el.has_attr("src")
-                else ""
+                _is_http_url(capsule_el.get("src"))
+                if isinstance(capsule_el, Tag)
+                else None
             )
 
-            app_id: str | None = None
-            for candidate in (
-                *(
-                    str(link["href"])
-                    for link in game.find_all("a", href=True)
-                    if isinstance(link, Tag)
-                ),
-                image_url,
-            ):
-                if app_match := re.search(r"/(?:app|apps)/(\d+)(?:/|\?|$)", candidate):
-                    app_id = app_match.group(1)
-                    break
-
-            hd_header = await self.fetch_game_header(app_id) if app_id else None
-            if hd_header is not None:
-                game_image = hd_header
-            else:
-                image_parts = image_url.split("/")
-                header_cache = (
-                    self._cache_path(f"header_{image_parts[-2]}.jpg")
-                    if len(image_parts) >= 2
-                    else None
-                )
-                game_image = (
-                    await self._fetch_cached(
-                        image_url, self._default_header, cache_file=header_cache
-                    )
-                    if image_url
-                    else self._default_header
-                )
-
             details_el = game.find("div", class_="game_info_details")
-            details_text = details_el.text.strip() if details_el else ""
+            details_text = details_el.get_text("\n", strip=True) if details_el else ""
             play_time_match = re.search(r"总时数\s*(.*?)\s*小时", details_text)
             play_time = play_time_match.group(1) if play_time_match else ""
-            last_played_match = re.search(r"最后运行日期：(.*) 日", details_text)
+            last_played_match = re.search(r"最后运行日期：(.*? 日)", details_text)
             last_played = (
-                f"最后运行日期：{last_played_match.group(1)} 日"
+                f"最后运行日期：{last_played_match.group(1)}"
                 if last_played_match is not None
-                else "当前正在游戏"
+                else ""
             )
 
             ach_specs: list[tuple[str, str]] = []
@@ -1995,20 +2387,14 @@ class SteamAPIClient:
                     continue
                 img_el = ach.find("img")
                 ach_url = (
-                    str(img_el["src"])
-                    if isinstance(img_el, Tag) and img_el.has_attr("src")
-                    else ""
+                    _is_http_url(img_el.get("src")) if isinstance(img_el, Tag) else None
                 )
-                ach_specs.append((str(ach.get("data-tooltip-text", "")), ach_url))
-
-            achievements = list(
-                await asyncio.gather(
-                    *(self._fetch_achievement(name, url) for name, url in ach_specs[:5])
-                )
-            )
+                if ach_url is not None:
+                    ach_specs.append((str(ach.get("data-tooltip-text", "")), ach_url))
 
             completed: int | None = None
             total: int | None = None
+            rare_text: str | None = None
             summary = game.find("span", class_="game_info_achievement_summary")
             if isinstance(summary, Tag):
                 parsed_progress = _parse_achievement_progress(
@@ -2016,27 +2402,64 @@ class SteamAPIClient:
                 )
                 if parsed_progress is not None:
                     completed, total = parsed_progress
+                rare_el = summary.find("span", class_="num_rare")
+                if isinstance(rare_el, Tag):
+                    rare_text = rare_el.get_text(" ", strip=True) or None
 
-            games.append(
-                RecentGame(
-                    game_name=game_name,
-                    game_image=game_image,
-                    play_time=play_time,
-                    last_played=last_played,
-                    achievements=achievements,
-                    completed_achievements=completed,
-                    total_achievements=total,
-                )
+            ribbon_group = game.find("span", class_="showcase_completion_ribbon_group")
+            ribbon_classes = (
+                ribbon_group.get("class") if isinstance(ribbon_group, Tag) else None
             )
-        return games
+            has_ribbon = isinstance(ribbon_classes, list) and (
+                "empty" not in ribbon_classes
+            )
+            is_perfect = has_ribbon or (
+                completed is not None
+                and total is not None
+                and total > 0
+                and completed >= total
+            )
+
+            async def _load_capsule() -> bytes:
+                if image_url is None:
+                    return self._default_header
+                return await self._fetch_cached(image_url, self._default_header)
+
+            async def _load_achievements() -> list[AchievementItem]:
+                if not ach_specs:
+                    return []
+                return list(
+                    await asyncio.gather(
+                        *(
+                            self._fetch_achievement(name, url)
+                            for name, url in ach_specs[:5]
+                        )
+                    )
+                )
+
+            game_image, achievements = await asyncio.gather(
+                _load_capsule(),
+                _load_achievements(),
+            )
+
+            return RecentGame(
+                game_name=game_name,
+                game_image=game_image,
+                play_time=play_time,
+                last_played=last_played,
+                achievements=achievements,
+                completed_achievements=completed,
+                total_achievements=total,
+                rare_achievements_text=rare_text,
+                is_perfect=is_perfect,
+            )
+
+        return list(await asyncio.gather(*(_parse_one(tag) for tag in game_tags)))
 
     async def _fetch_achievement(self, name: str, url: str) -> AchievementItem:
         if not url:
             return AchievementItem(name=name, image=self._default_achievement)
-        cache_file = self._cache_path(f"achievement_{_url_digest(url)}.img")
-        image = await self._fetch_cached(
-            url, self._default_achievement, cache_file=cache_file
-        )
+        image = await self._fetch_cached(url, self._default_achievement)
         return AchievementItem(name=name, image=image)
 
     async def _request_web_api_with_retry(

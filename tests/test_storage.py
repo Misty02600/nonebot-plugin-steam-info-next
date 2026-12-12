@@ -356,7 +356,34 @@ def test_scene_store_rolls_back_on_save_failure_and_owned_baseline_removal(
     assert store.is_enabled(identities.qq, "play")
 
     owned = OwnedGamesStore(tmp_path / "owned.json")
-    owned.merge_baseline("76561198000000001", ["730"])
+    with owned.transaction():
+        owned.merge_baseline("76561198000000001", ["730"])
+    assert owned.get_known_ids("76561198000000001") == {"730"}
+
+    # OwnedGamesStore.transaction() 写盘失败时完整回滚内存（新增与删除均不残留）
+    def fail_owned_save() -> None:
+        raise PermissionError("owned file locked")
+
+    def _commit_merges() -> None:
+        with owned.transaction():
+            owned.merge_baseline("76561198000000001", ["1245620"])
+            owned.merge_baseline("76561198000000002", ["367520"])
+
+    def _commit_remove() -> None:
+        with owned.transaction():
+            owned.remove_baseline("76561198000000001")
+
+    monkeypatch.setattr(owned, "save", fail_owned_save)
+    with pytest.raises(PermissionError):
+        _commit_merges()
+    assert owned.get_known_ids("76561198000000001") == {"730"}
+    assert not owned.has_baseline("76561198000000002")
+
+    with pytest.raises(PermissionError):
+        _commit_remove()
+    assert owned.get_known_ids("76561198000000001") == {"730"}
+
+    monkeypatch.undo()
     assert owned.remove_baseline("76561198000000001")
     assert not owned.remove_baseline("76561198000000001")
     assert not owned.has_baseline("76561198000000001")

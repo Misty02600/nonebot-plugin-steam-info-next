@@ -52,7 +52,7 @@ Steam Info 命令列表：
 - steam library [on|off]：查看或管理新游戏入库播报开关（仅管理员）"""
 
 
-@steam_help_cmd.handle()
+@steam_help_cmd.handle(parameterless=[SceneGuard])
 async def help_handle() -> None:
     await UniMessage(HELP_TEXT).finish()
 
@@ -147,9 +147,9 @@ async def info_handle(
 ) -> None:
     steam_id = await _resolve_query_steam_id(refs, target)
     profile = await get_steam_client().get_player_profile(steam_id)
-    png_bytes = await get_renderer().render_player_profile(
-        profile, to_friend_code(steam_id)
-    )
+    if profile is None:
+        await UniMessage("获取 Steam 个人主页失败，请稍后重试").finish()
+    png_bytes = await get_renderer().render_player_profile(profile)
     await UniMessage(Image(raw=png_bytes)).finish()
 
 

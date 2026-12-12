@@ -50,21 +50,23 @@ async def test_render_friends_status_covers_all_sections(
         FriendStatusItem(
             steam_id="1",
             avatar=avatar,
-            name="Alice",
-            status="Elden Ring",
+            name="超长昵称边界截断验证不裁切右侧徽章的测试玩家名称",
+            status="HELLDIVERS™ 绝地潜兵2：银河民主终极版超长标题",
             personastate=4,
             avatar_frame=avatar,
             game_icon=avatar,
-            game_name="Elden Ring",
+            game_name="HELLDIVERS™ 绝地潜兵2：银河民主终极版超长标题",
+            rich_presence="在船舰上 · 准备跃迁前往超级地球外围防线执行联机任务",
         ),
         FriendStatusItem(
             steam_id="1b",
             avatar=avatar,
             name="NoIcon",
-            status="Hades",
-            personastate=1,
+            status="Celeste",
+            personastate=3,
             game_icon=None,
-            game_name="Hades",
+            game_name="Celeste",
+            rich_presence="   ",
         ),
         FriendStatusItem(
             steam_id="3",
@@ -81,6 +83,13 @@ async def test_render_friends_status_covers_all_sections(
             personastate=2,
         ),
         FriendStatusItem(
+            steam_id="2b",
+            avatar=avatar,
+            name="Snoozer",
+            status="离开",
+            personastate=4,
+        ),
+        FriendStatusItem(
             steam_id="4",
             avatar=avatar,
             name="Dave",
@@ -90,17 +99,130 @@ async def test_render_friends_status_covers_all_sections(
     ]
 
     png = await renderer.render_friends_status(avatar, "测试 QQ 群", friends)
-    assert _png_size(png)[0] == 800
+    w_rich, h_rich = _png_size(png)
+    assert w_rich == 920
     assert len(png) > 1000
 
     sections = captured[-1]["sections"]
     assert isinstance(sections, list)
     assert [s["title"] for s in sections] == ["游戏中", "在线好友", "离线"]
-    # 与旧版 draw.py 一致：「游戏中」不显示人数计数，「在线好友」中离开排在忙碌后
+    assert [s["kind"] for s in sections] == ["gaming", "online", "offline"]
+    # 「游戏中」不显示人数计数；「在线好友」中活跃排前，离开（3）与打盹（4）排在末尾
     assert sections[0]["count_text"] is None
-    assert sections[1]["count_text"] == "(2)"
+    assert sections[1]["count_text"] == "(3)"
     assert sections[2]["count_text"] == "(1)"
-    assert [r["display_name"] for r in sections[1]["rows"]] == ["Bob", "Carol"]
+    assert [r["display_name"] for r in sections[1]["rows"]] == [
+        "Bob",
+        "Carol",
+        "Snoozer",
+    ]
+    # 混排时仅含有效 rich_presence 的行启用三行扩展；游戏中离开/打盹均用绿色虚线，仅打盹（4）显示绿 zzz
+    gaming_rows = sections[0]["rows"]
+    assert [
+        (
+            r["display_name"],
+            r["has_rich_presence"],
+            r["rich_presence"],
+            r["accent_bar_class"],
+            r["accent_bar_dashed"],
+            r["badge_src"],
+            r["badge_away"],
+        )
+        for r in gaming_rows
+    ] == [
+        ("NoIcon", False, None, "accent-bar-gaming", True, None, False),
+        (
+            "超长昵称边界截断验证不裁切右侧徽章的测试玩家名称",
+            True,
+            "在船舰上 · 准备跃迁前往超级地球外围防线执行联机任务",
+            "accent-bar-gaming",
+            True,
+            "asset://zzz_gaming.png",
+            False,
+        ),
+    ]
+    # 在线亮蓝实线、离开（3）暗蓝虚线无 zzz、打盹（4）暗蓝虚线 + 柔和 zzz、离线无竖线
+    assert [
+        (
+            r["display_name"],
+            r["accent_bar_class"],
+            r["accent_bar_dashed"],
+            r["badge_src"],
+            r["badge_away"],
+        )
+        for r in sections[1]["rows"]
+    ] == [
+        ("Bob", "accent-bar-online", False, "asset://busy.png", False),
+        ("Carol", "accent-bar-away", True, None, False),
+        ("Snoozer", "accent-bar-away", True, "asset://zzz_online.png", True),
+    ]
+    assert [
+        (
+            r["display_name"],
+            r["accent_bar_class"],
+            r["accent_bar_dashed"],
+            r["badge_src"],
+        )
+        for r in sections[2]["rows"]
+    ] == [("Dave", None, False, None)]
+
+    # 去掉唯一一条 rich_presence 后，画布逻辑高度恰好减少 12px（90px -> 78px，2x DPR 差 24px；同时证明超长文本未换行）
+    friends[0].rich_presence = None
+    png_plain = await renderer.render_friends_status(avatar, "测试 QQ 群", friends)
+    w_plain, h_plain = _png_size(png_plain)
+    assert w_plain == 920
+    assert h_rich - h_plain == 24
+
+    # collapse_non_gaming=True：仅展开「游戏中」，在线与离线折叠为单行计数底栏，画布显著更短
+    png_collapsed = await renderer.render_friends_status(
+        avatar, "测试 QQ 群", friends, collapse_non_gaming=True
+    )
+    w_col, h_col = _png_size(png_collapsed)
+    assert w_col == 920
+    assert h_col < h_plain
+    col_sections = captured[-1]["sections"]
+    assert isinstance(col_sections, list)
+    assert [
+        (s["title"], s["count_text"], s["collapsed"], len(s["rows"]))
+        for s in col_sections
+    ] == [
+        ("游戏中", None, False, 2),
+        ("在线好友", "(3)", True, 0),
+        ("离线", "(1)", True, 0),
+    ]
+
+    # 无人游玩时仅渲染折叠底栏，不崩溃
+    non_gaming = [f for f in friends if f.game_name is None]
+    png_no_gaming = await renderer.render_friends_status(
+        avatar, "测试 QQ 群", non_gaming, collapse_non_gaming=True
+    )
+    assert _png_size(png_no_gaming)[0] == 920
+    assert [
+        (s["title"], s["collapsed"], len(s["rows"]))
+        for s in captured[-1]["sections"]  # type: ignore[index]
+    ] == [("在线好友", True, 0), ("离线", True, 0)]
+
+    # 空头像字节自动回退内置默认头像，不触发 takumi 解码异常
+    png_empty_avatar = await renderer.render_friends_status(
+        avatar,
+        "测试 QQ 群",
+        [
+            FriendStatusItem(
+                steam_id="9",
+                avatar=b"",
+                name="EmptyAvatar",
+                status="离线",
+                personastate=0,
+                game_name="NonSteamMod",
+            )
+        ],
+        collapse_non_gaming=True,
+    )
+    assert _png_size(png_empty_avatar)[0] == 920
+    assert (
+        captured[-1]["sections"][0]["rows"][0]["avatar_src"]  # type: ignore[index]
+        == "asset://unknown_avatar.jpg"
+    )
 
 
 async def test_render_play_changes_supports_three_states_frames_and_fallback() -> None:
@@ -172,30 +294,37 @@ async def test_render_play_changes_supports_three_states_frames_and_fallback() -
     assert len(stacked) > len(single_fallback)
 
 
-async def test_render_player_profile_legacy_widescreen_bg_dots_and_theme(
+async def test_render_player_profile_official_steam_themes_and_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from nonebot_plugin_steam_info_next.infra import render as render_mod
     from nonebot_plugin_steam_info_next.infra.render import (
-        ICONS_DIR,
         SteamCardRenderer,
-        _derive_profile_theme_from_rgba,
-        _read_image_size,
+        _level_ring_color,
+        _resolve_profile_theme,
     )
     from nonebot_plugin_steam_info_next.models import (
         AchievementItem,
         PlayerProfile,
+        ProfileBadge,
+        ProfileCountLink,
+        ProfilePrimaryGroup,
         RecentGame,
     )
 
-    # 校验静态默认背景图尺寸读取及非法数据兜底
-    bg_dots = (ICONS_DIR / "bg_dots.png").read_bytes()
-    assert _read_image_size(bg_dots) == (1920, 1200)
-    assert _read_image_size(_sample_icon_bytes()) is not None
-    assert _read_image_size(b"not-an-image") is None
+    # 官方主题色解析与未知主题回退 DefaultTheme，以及等级色环规则
+    midnight = _resolve_profile_theme("MidnightTheme")
+    default = _resolve_profile_theme("DefaultTheme")
+    assert midnight["grad_bg"] == "rgba(10, 14, 32, 0.93)"
+    assert midnight["bar_base"] == "rgba(26, 159, 255, 0.52)"
+    assert default["bar_base"] == "rgba(26, 159, 255, 0.83)"
+    assert _resolve_profile_theme("UnknownCustomTheme") == default
     assert (
-        _derive_profile_theme_from_rgba(b"", 4, 4) == render_mod._DEFAULT_PROFILE_THEME
+        _resolve_profile_theme("SteamDeckTheme")["stats_bg"] == "rgba(10, 14, 24, 0.72)"
     )
+    assert _level_ring_color(0) == "#9b9b9b"
+    assert _level_ring_color(30) == "#fecc23"
+    assert _level_ring_color(130) == "#fecc23"
 
     # 系统无可用中文字体时降级到内置默认字体，不崩溃
     monkeypatch.setattr(render_mod, "_discover_system_font_files", lambda: [])
@@ -212,11 +341,31 @@ async def test_render_player_profile_legacy_widescreen_bg_dots_and_theme(
     img = _sample_icon_bytes()
     wide_profile = PlayerProfile(
         player_name="Misty",
-        description="Just playing games.",
+        description="愿寂夜与暗影永存",
         avatar=img,
         avatar_frame=img,
         background=_sample_header_bytes(),
-        recent_2_week_play_time="37.2 小时（过去 2 周）",
+        theme_id="MidnightTheme",
+        location="Chengdu, Sichuan, China",
+        flag_image=img,
+        level=30,
+        favorite_badge=ProfileBadge(name="RABI-RIBI!", xp="500 点经验值", icon=img),
+        status_kind="online",
+        status_text="当前在线",
+        awards_count="2",
+        award_icons=[img, img],
+        badges_count="48",
+        badge_icons=[img, img, img, img],
+        count_links=[
+            ProfileCountLink("游戏", "164"),
+            ProfileCountLink("库存", None),
+            ProfileCountLink("截图", "4"),
+        ],
+        groups_count="1",
+        primary_group=ProfilePrimaryGroup(
+            name="Archi's SC Farm", member_count="5,420,257 名成员", avatar=img
+        ),
+        recent_2_week_play_time="36.5 小时（过去 2 周）",
         games=[
             RecentGame(
                 game_name="Dead Cells",
@@ -228,6 +377,8 @@ async def test_render_player_profile_legacy_widescreen_bg_dots_and_theme(
                 ],
                 completed_achievements=121,
                 total_achievements=121,
+                rare_achievements_text="45 项为稀有",
+                is_perfect=True,
             ),
             RecentGame(
                 game_name="MONOMOON",
@@ -244,46 +395,68 @@ async def test_render_player_profile_legacy_widescreen_bg_dots_and_theme(
                 game_name="No Achievement Game",
                 game_image=img,
                 play_time="2.0",
-                last_played="当前正在游戏",
+                last_played="",
             ),
         ],
     )
 
-    png_wide = await renderer.render_player_profile(wide_profile, "849111706")
+    png_wide = await renderer.render_player_profile(wide_profile)
     w_wide, h_wide = _png_size(png_wide)
     assert w_wide == 2880
-    assert h_wide >= 1440
+    assert h_wide >= 900
     assert len(png_wide) > 1000
 
     wide_ctx = captured[-1]
+    assert wide_ctx["has_bg"] is True
     assert wide_ctx["background_src"] == "img://profile-bg"
     assert wide_ctx["avatar_frame_src"] == "img://profile-avatar-frame"
-    assert isinstance(wide_ctx["theme"], dict)
-    assert "ach_bg" in wide_ctx["theme"]
+    assert wide_ctx["level"] == 30
+    assert wide_ctx["level_ring_color"] == "#fecc23"
+    assert wide_ctx["flag_src"] == "img://profile-flag"
     rendered_games = wide_ctx["games"]
     assert isinstance(rendered_games, list)
     assert len(rendered_games[0]["achievement_srcs"]) == 5
     assert rendered_games[0]["overflow_count"] == 116
-    assert rendered_games[0]["percent"] == 100
+    assert rendered_games[0]["percent"] == 100.0
+    assert rendered_games[0]["is_perfect"] is True
+    assert rendered_games[0]["rare_text"] == "45 项为稀有"
     assert len(rendered_games[1]["achievement_srcs"]) == 4
     assert rendered_games[1]["overflow_count"] == 0
     assert rendered_games[2]["has_achievements"] is False
 
-    # 无个人主页背景时使用内置 bg_dots.png（1920x1200）保持宽屏主页布局
-    default_bg_profile = PlayerProfile(
+    # 无个人主页背景时保持统一的 1920 宽屏布局并用默认点阵底图，且空头像安全回退占位图
+    nobg_profile = PlayerProfile(
         player_name="Misty",
-        description="Just playing games.",
-        avatar=img,
+        description="",
+        avatar=b"",
         avatar_frame=None,
         background=None,
+        theme_id="DefaultTheme",
+        status_kind="in-game",
+        status_text="当前游戏中",
+        status_game_name="Dead Cells",
         recent_2_week_play_time=None,
         games=[],
     )
-    png_default = await renderer.render_player_profile(default_bg_profile, "849111706")
-    assert _png_size(png_default) == (2880, 1800)
+    png_nobg = await renderer.render_player_profile(nobg_profile)
+    w_nobg, h_nobg = _png_size(png_nobg)
+    assert w_nobg == 2880
+    assert h_nobg >= 500
+    assert captured[-1]["has_bg"] is False
     assert captured[-1]["background_src"] == "asset://bg_dots.png"
+    assert captured[-1]["avatar_src"] == "asset://unknown_avatar.jpg"
     assert captured[-1]["avatar_frame_src"] is None
-    assert png_default != png_wide
+
+    # 私密个人资料也能正常渲染
+    private_profile = PlayerProfile(
+        player_name="PrivateUser",
+        description="",
+        avatar=img,
+        is_private=True,
+    )
+    png_private = await renderer.render_player_profile(private_profile)
+    assert _png_size(png_private)[0] == 2880
+    assert captured[-1]["is_private"] is True
 
 
 async def test_render_owned_games_supports_single_multi_discount_and_fallback() -> None:
@@ -471,6 +644,20 @@ async def test_render_store_game_with_and_without_itad_and_svg_chart() -> None:
     assert "原价 ¥58" in legend
     assert "史低 ¥29" in legend
 
+    # ITAD overview 缺失（lowest_price=None）仅保留近 1 年历史点时，图例标「近1年低」而非「史低」
+    history_no_overview = StorePriceHistory(
+        lowest_price=None,
+        lowest_timestamp=None,
+        regular_price=58.0,
+        points=history.points,
+    )
+    built_1y = build_price_chart_svg(
+        history_no_overview, current_price=29.0, regular_price=58.0, now=now_ts
+    )
+    assert built_1y is not None
+    assert "近1年低 ¥29" in built_1y[2]
+    assert "史低" not in built_1y[2]
+
     renderer = _make_renderer()
     avatar = _sample_icon_bytes()
     header = _sample_header_bytes()
@@ -587,6 +774,18 @@ async def test_render_store_game_hides_discount_on_free_and_uses_ceil_days(
     )
     await renderer.render_store_game(exact_day, now=now_ts)
     assert captured[-1]["discount_end"] == "特惠剩余 1 天"
+
+    # 3. supports_schinese=None（未知语言支持）时隐藏简中标签并正常出图
+    unknown_lang = StoreGameCardData(
+        detail=StoreGameDetail(
+            app_id="777777",
+            name="Browse Only",
+            supports_schinese=None,
+        )
+    )
+    png_unknown = await renderer.render_store_game(unknown_lang, now=now_ts)
+    assert captured[-1]["cn_label"] is None
+    assert _png_size(png_unknown)[0] == 1080
 
 
 async def test_render_store_game_uses_latest_lowest_date_and_new_low_price(
