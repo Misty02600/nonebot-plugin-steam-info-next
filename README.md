@@ -122,13 +122,13 @@ STEAM_API_KEY=["你的 Steam Web API Key"]  # 也支持单个字符串
 
 ### 效果图
 
-#### 播报卡片（游玩状态三态 / 新游戏入库）
+#### 播报卡片
 
 <table>
   <tr>
     <td align="center">
-      <img src="./images/play_changes.png" width="420" alt="游玩状态三态播报"><br>
-      <sub>游玩状态播报（<code>part</code> 模式）</sub>
+      <img src="./images/play_changes.png" width="420" alt="游玩状态播报"><br>
+      <sub>游玩状态播报</sub>
     </td>
     <td align="center">
       <img src="./images/owned_games.png" width="420" alt="新游戏入库播报"><br>
@@ -143,19 +143,19 @@ STEAM_API_KEY=["你的 Steam Web API Key"]  # 也支持单个字符串
   <tr>
     <td align="center" valign="top">
       <img src="./images/friends_status.png" width="360" alt="好友状态总览"><br>
-      <sub>群友状态总览（<code>steam check</code>）</sub>
+      <sub>群友状态总览</sub>
     </td>
     <td align="center" valign="top">
       <img src="./images/store_game.png" width="420" alt="游戏商店查询"><br>
-      <sub>游戏查询与史低曲线（<code>steam game 老头环</code>）</sub>
+      <sub>游戏查询与史低曲线</sub>
     </td>
   </tr>
 </table>
 
-#### Steam 个人主页卡片（`steam info`）
+#### Steam 个人主页卡片
 
 <img src="./images/player_profile.png" width="840" alt="Steam 个人主页卡片">
 
-#### 游玩时长拼图墙（`steam wall`）
+#### 游玩时长拼图墙
 
 <img src="./images/playtime_wall.png" width="460" alt="Steam 游玩时长拼图墙">
