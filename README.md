@@ -15,7 +15,7 @@
 
 跨平台 Steam 好友状态播报与资料卡片 NoneBot2 插件。
 
-- **跨平台**：基于 `nonebot-plugin-uniref` 和 `nonebot-plugin-alconna` 跨平台开发
+- **跨平台**：基于 [nonebot-plugin-uniref](https://github.com/Misty02600/nonebot-plugin-uniref) 和 [nonebot-plugin-alconna](https://github.com/nonebot/plugin-alconna) 跨平台开发
 - **游玩状态播报**：支持按群开关和忽略游戏，提供三种播报方式
 - **新游戏入库播报**：检测并推送用户新入库游戏
 - **好友与个人资料卡片**：高度还原 Steam 风格，支持查看群友状态、个人主页、游戏拼图墙
@@ -95,7 +95,7 @@ STEAM_API_KEY=["你的 Steam Web API Key"]  # 也支持单个字符串
 # STEAM_ITAD_API_KEY=
 ```
 
-> 字体说明：插件直接自动使用系统自带中文字体（Windows 微软雅黑 / macOS 苹方 / Linux 通过 `fc-match` 匹配）。若 Linux 服务器未预装中文字体，安装思源黑体即可开箱使用（如 Debian/Ubuntu 执行 `sudo apt install fonts-noto-cjk`）。
+> 字体说明：插件直接自动使用系统自带中文字体（Windows 微软雅黑 / macOS 苹方 / Linux 通过 `fc-match` 匹配）。
 
 ## 🎉 使用
 
@@ -105,7 +105,7 @@ STEAM_API_KEY=["你的 Steam Web API Key"]  # 也支持单个字符串
 | :------------------------------------------ | :----: | :---------------------------- |
 | `steam [help]`                              |  成员  | 查看帮助说明                                      |
 | `steam bind <SteamID\|好友代码> [@用户]`    |  成员  | 绑定当前群或频道的 Steam 账号（指定他人需管理员） |
-| `steam unbind [<@用户\|SteamID\|好友代码>]` |  成员  | 解绑当前群或频道的 Steam 账号                     |
+| `steam unbind [<@用户\|SteamID\|好友代码>]` |  成员  | 解绑当前群或频道的 Steam 账号（带参数需管理员）   |
 | `steam list`                                |  成员  | 列出已绑定的 Steam 账号       |
 | `steam check`                               |  成员  | 渲染当前场景好友状态总览图    |
 | `steam info [<@用户\|SteamID\|好友代码>]`   |  成员  | 渲染 Steam 个人主页卡片       |
@@ -117,27 +117,31 @@ STEAM_API_KEY=["你的 Steam Web API Key"]  # 也支持单个字符串
 
 - 所有指令与链接解析均作用于群聊与文字频道（不支持私聊）。
 - 发送商店链接会自动解析并发送游戏商店卡片。
-- 支持在提供退群/退服通知的平台上自动清理离开成员的绑定。
+- 支持成员离开时自动解绑。
 - 新游戏入库播报每 30 分钟轮询一次。
 
-### 效果图
+## 🎨 效果图
 
-#### 播报卡片
+### 播报卡片
 
 <table>
   <tr>
-    <td align="center">
-      <img src="./images/play_changes.png" width="420" alt="游玩状态播报"><br>
-      <sub>游玩状态播报</sub>
+    <td align="center" valign="top">
+      <img src="./images/play_changes.png" width="300" alt="游玩状态播报（part）"><br>
+      <sub>游玩状态播报（part）</sub>
     </td>
-    <td align="center">
-      <img src="./images/owned_games.png" width="420" alt="新游戏入库播报"><br>
+    <td align="center" valign="top">
+      <img src="./images/friends_status_all.png" width="260" alt="游玩状态播报（all）"><br>
+      <sub>游玩状态播报（all）</sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="./images/owned_games.png" width="300" alt="新游戏入库播报"><br>
       <sub>新游戏入库播报</sub>
     </td>
   </tr>
 </table>
 
-#### 好友状态总览与游戏查询
+### 好友状态总览与游戏查询
 
 <table>
   <tr>
@@ -146,16 +150,28 @@ STEAM_API_KEY=["你的 Steam Web API Key"]  # 也支持单个字符串
       <sub>群友状态总览</sub>
     </td>
     <td align="center" valign="top">
-      <img src="./images/store_game.png" width="420" alt="游戏商店查询"><br>
-      <sub>游戏查询与史低曲线</sub>
+      <img src="./images/store_game.png" width="420" alt="游戏查询"><br>
+      <sub>游戏查询</sub>
     </td>
   </tr>
 </table>
 
-#### Steam 个人主页卡片
+### Steam 个人主页卡片
 
-<img src="./images/player_profile.png" width="840" alt="Steam 个人主页卡片">
+<table>
+  <tr>
+    <td align="center">
+      <img src="./images/player_profile.jpg" width="840" alt="Steam 个人主页卡片">
+    </td>
+  </tr>
+</table>
 
-#### 游玩时长拼图墙
+### 游玩时长拼图墙
 
-<img src="./images/playtime_wall.png" width="460" alt="Steam 游玩时长拼图墙">
+<table>
+  <tr>
+    <td align="center">
+      <img src="./images/playtime_wall.jpg" width="460" alt="Steam 游玩时长拼图墙">
+    </td>
+  </tr>
+</table>
