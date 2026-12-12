@@ -46,7 +46,7 @@ Steam Info 命令列表：
 - steam check：查看当前群或频道的 Steam 好友状态图
 - steam info [<@用户|SteamID|好友代码>]：查看 Steam 个人主页卡片
 - steam wall [<@用户|SteamID|好友代码>]：查看 Steam 游玩时长拼图墙
-- steam game <游戏名|商店链接>：查看 Steam 游戏信息与价格
+- steam game <游戏名>：查看 Steam 游戏信息与价格
 - steam ignore [(add|del) <游戏名|AppID>]：查看或管理忽略播报的游戏列表（仅管理员）
 - steam play [on|off]：查看或管理游玩状态播报开关（仅管理员）
 - steam library [on|off]：查看或管理新游戏入库播报开关（仅管理员）"""
@@ -196,19 +196,15 @@ async def game_handle(refs: RefContext, query: Match[UniMessage]) -> None:
         " ".join(query.result.extract_plain_text().split()) if query.available else ""
     )
     if not raw_text:
-        await UniMessage(
-            "请输入游戏名或商店链接，格式：steam game <游戏名|商店链接>"
-        ).finish()
+        await UniMessage("请输入游戏名，格式：steam game <游戏名>").finish()
 
     client = get_steam_client()
-    app_id = extract_store_app_id(raw_text)
+    try:
+        app_id = await client.search_store_game(raw_text)
+    except SteamAPIUnavailable:
+        await UniMessage("获取 Steam 游戏信息失败").finish()
     if app_id is None:
-        try:
-            app_id = await client.search_store_game(raw_text)
-        except SteamAPIUnavailable:
-            await UniMessage("获取 Steam 游戏信息失败").finish()
-        if app_id is None:
-            await UniMessage("未找到匹配的 Steam 游戏").finish()
+        await UniMessage("未找到匹配的 Steam 游戏").finish()
 
     card = await build_store_game_card(
         app_id,

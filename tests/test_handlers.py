@@ -859,7 +859,7 @@ async def test_ignore_games_command_view_add_del_and_permissions(
         ctx.receive_event(bot, missing_game)
         ctx.should_call_send(
             missing_game,
-            Message("请输入游戏名或商店链接，格式：steam game <游戏名|商店链接>"),
+            Message("请输入游戏名，格式：steam game <游戏名>"),
             result=None,
         )
         ctx.should_finished(m.steam_game_cmd)
@@ -1206,6 +1206,8 @@ async def test_game_command_and_passive_store_link_listener(
             return "367520"
         if term == "2077":
             return "1091500"
+        if term == "MissingDetail":
+            return "99999999"
         if term == "NotExist":
             return None
         raise SteamAPIUnavailable("down")
@@ -1254,7 +1256,7 @@ async def test_game_command_and_passive_store_link_listener(
         )
         ctx.should_finished(m.steam_game_cmd)
 
-        # 3. 主动查询：按带空格游戏名 / 纯数字游戏名(如 2077 走搜索) / 搜不到 / 搜索异常 / 详情失败 / 直接带商店链接（仅回复一次）
+        # 3. 主动查询：按带空格游戏名 / 纯数字游戏名(如 2077 走搜索) / 搜不到 / 搜索异常 / 详情失败
         by_name = fake_group_message_event_v11(
             message=Message("steam game Hollow Knight"), group_id=1001, user_id=42
         )
@@ -1291,26 +1293,13 @@ async def test_game_command_and_passive_store_link_listener(
         ctx.should_finished(m.steam_game_cmd)
 
         missing_detail = fake_group_message_event_v11(
-            message=Message("steam game https://store.steampowered.com/app/99999999/"),
+            message=Message("steam game MissingDetail"),
             group_id=1001,
             user_id=42,
         )
         ctx.receive_event(bot, missing_detail)
         ctx.should_call_send(
             missing_detail, Message("获取 Steam 游戏信息失败"), result=None
-        )
-        ctx.should_finished(m.steam_game_cmd)
-
-        cmd_with_link = fake_group_message_event_v11(
-            message=Message(
-                "steam game https://store.steampowered.com/app/367520/Hollow_Knight/"
-            ),
-            group_id=1001,
-            user_id=42,
-        )
-        ctx.receive_event(bot, cmd_with_link)
-        ctx.should_call_send(
-            cmd_with_link, Message(MessageSegment.image(b"\x89PNGstore")), result=None
         )
         ctx.should_finished(m.steam_game_cmd)
 
@@ -1347,11 +1336,11 @@ async def test_game_command_and_passive_store_link_listener(
         ctx.receive_event(bot, invalid_link)
         ctx.should_pass_rule(m.steam_store_link_cmd)
 
-    # 2077 走游戏名搜索命中 1091500；主动带链接仅回复一次；被动多链接仅解析第 1 个 730
+    # 2077 走游戏名搜索命中 1091500；被动多链接仅解析第 1 个 730
     assert [
         call.args[0].detail.app_id
         for call in fake_renderer.render_store_game.await_args_list
-    ] == ["367520", "1091500", "367520", "730", "730"]
+    ] == ["367520", "1091500", "730", "730"]
     assert fake_renderer.render_store_game.await_args_list[0].args[0].total_owners == 1
 
 

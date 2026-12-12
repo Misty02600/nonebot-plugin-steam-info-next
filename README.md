@@ -110,7 +110,7 @@ STEAM_API_KEY=["你的 Steam Web API Key"]  # 也支持单个字符串
 | `steam check`                               |  成员  | 渲染当前场景好友状态总览图    |
 | `steam info [<@用户\|SteamID\|好友代码>]`   |  成员  | 渲染 Steam 个人主页卡片       |
 | `steam wall [<@用户\|SteamID\|好友代码>]`   |  成员  | 查看 Steam 游玩时长拼图墙     |
-| `steam game <游戏名\|商店链接>`             |  成员  | 查看 Steam 游戏信息与价格     |
+| `steam game <游戏名>`                       |  成员  | 查看 Steam 游戏信息与价格     |
 | `steam ignore [(add\|del) <游戏名\|AppID>]` | 管理员 | 查看或管理忽略播报的游戏列表  |
 | `steam play [on\|off]`                      | 管理员 | 查看或管理游玩状态播报开关    |
 | `steam library [on\|off]`                   | 管理员 | 查看或管理新游戏入库播报开关  |

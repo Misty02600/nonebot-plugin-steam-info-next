@@ -67,7 +67,7 @@ steam_cmd = on_alconna(
         ),
         Subcommand(
             "game",
-            Args["query?#游戏名或商店链接", AllParam],
+            Args["query?#游戏名", AllParam],
             help_text="查看 Steam 游戏信息与价格",
         ),
         Subcommand(
@@ -139,7 +139,7 @@ def _has_store_link(event: Event) -> bool:
     return extract_store_app_id(event.get_plaintext()) is not None
 
 
-# 优先级低于 steam_cmd(priority=10) 且 steam_game_cmd 启用 block=True，避免主动命令触发双重回复。
+# 优先级低于 steam_cmd(priority=10)，仅被动解析群聊/频道中的 Steam 商店链接。
 steam_store_link_cmd = on_message(
     rule=Rule(_has_store_link),
     priority=20,
