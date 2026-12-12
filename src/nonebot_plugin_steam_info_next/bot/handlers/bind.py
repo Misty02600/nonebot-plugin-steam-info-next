@@ -1,11 +1,12 @@
-"""Steam 账号绑定、添加与解绑命令处理器。"""
+"""Steam 账号绑定、解绑及退群自动清理处理器。"""
 
 from __future__ import annotations
 
 from nonebot.adapters import Bot, Event
 from nonebot.log import logger
-from nonebot_plugin_alconna import At, Match, UniMessage
-from nonebot_plugin_uniref import RefContext, RefUnavailableError
+from nonebot_plugin_alconna import At, AtAll, Match, UniMessage
+from nonebot_plugin_uninfo import Uninfo
+from nonebot_plugin_uniref import RefContext, RefUnavailableError, SceneKind
 
 from ...infra.steam_client import SteamAPIUnavailable
 from ...models import PlayerSummary
@@ -16,8 +17,12 @@ from ..runtime import (
     get_store,
     schedule_owned_games_refresh,
 )
-from .depends import ADMIN_PERMISSION, AdminGuard, SceneGuard
-from .matcher import steam_add_cmd, steam_bind_cmd, steam_unbind_cmd
+from .depends import ADMIN_PERMISSION, SceneGuard
+from .matcher import (
+    steam_bind_cmd,
+    steam_member_leave_notice,
+    steam_unbind_cmd,
+)
 
 
 def _prune_orphan_baseline(steam_id: str) -> None:
@@ -48,22 +53,54 @@ def _format_account_label(steam_id: str, player: PlayerSummary | None) -> str:
 
 
 @steam_bind_cmd.handle(parameterless=[SceneGuard])
-async def bind_handle(refs: RefContext, steam_id: Match[str]) -> None:
+async def bind_handle(
+    bot: Bot,
+    event: Event,
+    refs: RefContext,
+    steam_id: Match[str],
+    target: Match[At | AtAll],
+) -> None:
+    is_other = False
+    if target.available:
+        at = target.result
+        if not isinstance(at, At) or at.flag != "user":
+            await UniMessage("请 @ 具体群成员").finish()
+        if at.target == bot.self_id:
+            await UniMessage("不能为机器人绑定 Steam 账号").finish()
+        try:
+            resolved_user = refs.build_user_ref(at.target)
+        except (ValueError, RefUnavailableError):
+            await UniMessage("请 @ 具体群成员").finish()
+        if resolved_user != refs.user_ref:
+            if not await ADMIN_PERMISSION(bot, event):
+                await UniMessage("仅管理员可以为其他成员绑定账号").finish()
+            is_other = True
+        target_user = resolved_user
+    else:
+        target_user = refs.user_ref
+
     parsed_id = parse_steam_id(steam_id.result) if steam_id.available else None
     if parsed_id is None:
         await UniMessage(
-            "请输入正确的 SteamID 或好友代码，格式：steam bind <SteamID|好友代码>"
+            "请输入正确的 SteamID 或好友代码，格式：steam bind <SteamID|好友代码> [@用户]"
         ).finish()
 
     player, api_unavailable = await _verify_steam_account(parsed_id)
     scene_store = get_store()
-    previous_bind = scene_store.get_bind(refs.scene_ref, refs.user_ref)
-    result = scene_store.bind(refs.scene_ref, refs.user_ref, parsed_id)
+    previous_bind = scene_store.get_bind(refs.scene_ref, target_user)
+    previous_steam_id = previous_bind.steam_id if previous_bind is not None else None
+    try:
+        parent_scene = refs.parent_scene_ref
+    except (RefUnavailableError, ValueError, TypeError):
+        parent_scene = None
+    result = scene_store.bind(
+        refs.scene_ref, target_user, parsed_id, parent_scene=parent_scene
+    )
     if result == "occupied":
         await UniMessage("该 Steam 账号已被其他成员绑定").finish()
 
-    if previous_bind is not None and previous_bind.steam_id != parsed_id:
-        _prune_orphan_baseline(previous_bind.steam_id)
+    if previous_steam_id is not None and previous_steam_id != parsed_id:
+        _prune_orphan_baseline(previous_steam_id)
     schedule_owned_games_refresh(
         [parsed_id],
         client=get_steam_client(),
@@ -72,34 +109,12 @@ async def bind_handle(refs: RefContext, steam_id: Match[str]) -> None:
     label = _format_account_label(parsed_id, player)
     suffix = "（暂无法连接 Steam API 校验，已先保存）" if api_unavailable else ""
 
+    if is_other:
+        action = "更新" if result == "updated" else "绑定"
+        await UniMessage(f"已为该用户{action} SteamID：{label}{suffix}").finish()
     if result == "updated":
         await UniMessage(f"已更新你的 SteamID 为 {label}{suffix}").finish()
     await UniMessage(f"已绑定你的 SteamID 为 {label}{suffix}").finish()
-
-
-@steam_add_cmd.handle(parameterless=[SceneGuard, AdminGuard])
-async def add_watch_handle(refs: RefContext, steam_id: Match[str]) -> None:
-    parsed_id = parse_steam_id(steam_id.result) if steam_id.available else None
-    if parsed_id is None:
-        await UniMessage(
-            "请输入正确的 SteamID 或好友代码，格式：steam add <SteamID|好友代码>"
-        ).finish()
-
-    player, api_unavailable = await _verify_steam_account(parsed_id)
-    result = get_store().add_watch(refs.scene_ref, parsed_id)
-    if result == "occupied":
-        await UniMessage("该 Steam 账号已被其他成员绑定").finish()
-    if result == "exists":
-        await UniMessage("该 Steam 账号已添加").finish()
-
-    schedule_owned_games_refresh(
-        [parsed_id],
-        client=get_steam_client(),
-        owned_store=get_owned_games_store(),
-    )
-    label = _format_account_label(parsed_id, player)
-    suffix = "（暂无法连接 Steam API 校验，已先保存）" if api_unavailable else ""
-    await UniMessage(f"已添加 Steam 账号：{label}{suffix}").finish()
 
 
 @steam_unbind_cmd.handle(parameterless=[SceneGuard])
@@ -145,3 +160,42 @@ async def unbind_handle(
         await UniMessage("未绑定该 SteamID").finish()
     _prune_orphan_baseline(removed.steam_id)
     await UniMessage(f"已解绑 SteamID：{removed.steam_id}").finish()
+
+
+@steam_member_leave_notice.handle()
+async def member_leave_handle(
+    bot: Bot,
+    event: Event,
+    session: Uninfo,
+    refs: RefContext,
+) -> None:
+    """监听跨平台退群/退服通知并静默清理离开成员的 Steam 绑定与孤立游戏库基线。"""
+    if getattr(event, "sub_type", None) == "kick_me":
+        return
+    try:
+        scene = refs.scene_ref
+        user = refs.user_ref
+    except (RefUnavailableError, ValueError, TypeError):
+        return
+
+    if session.user.id == bot.self_id or user.id == bot.self_id:
+        return
+
+    scene_store = get_store()
+    if scene.type in (SceneKind.GROUP, SceneKind.CHANNEL_TEXT):
+        removed = scene_store.unbind(scene, user)
+        if removed is not None:
+            _prune_orphan_baseline(removed.steam_id)
+            logger.info(
+                f"成员 {user.encode()} 离开场景 {scene.encode()}，已自动解绑 Steam 账号 {removed.steam_id}"
+            )
+        return
+
+    if scene.type is SceneKind.GUILD:
+        removed_records = scene_store.unbind_by_parent(scene, user)
+        for steam_id in {record.steam_id for record in removed_records}:
+            _prune_orphan_baseline(steam_id)
+        if removed_records:
+            logger.info(
+                f"成员 {user.encode()} 离开服务器 {scene.encode()}，已联动解绑 {len(removed_records)} 条 Steam 绑定"
+            )

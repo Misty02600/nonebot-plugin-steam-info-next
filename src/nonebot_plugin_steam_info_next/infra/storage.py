@@ -18,8 +18,7 @@ from ..models import (
     SceneDataStore,
 )
 
-BindResult = Literal["bound", "updated", "claimed", "occupied"]
-WatchResult = Literal["added", "exists", "occupied"]
+BindResult = Literal["bound", "updated", "occupied"]
 BroadcastKind = Literal["play", "library"]
 
 _SUPPORTED_SCENE_KINDS = (SceneKind.GROUP, SceneKind.CHANNEL_TEXT)
@@ -48,6 +47,8 @@ def _validate_scene_store(data: SceneDataStore) -> None:
         scene = SceneRef.decode(key)
         if scene.type not in _SUPPORTED_SCENE_KINDS:
             raise ValueError("无效的群/文字场景引用")
+        if config.parent_scene_ref is not None:
+            SceneRef.decode(config.parent_scene_ref)
 
         users: set[str] = set()
         steam_ids: set[str] = set()
@@ -58,11 +59,12 @@ def _validate_scene_store(data: SceneDataStore) -> None:
                 raise ValueError(f"场景 {key} 存在重复 Steam ID：{record.steam_id}")
             steam_ids.add(record.steam_id)
 
-            if record.user_ref is not None:
-                UserRef.decode(record.user_ref)
-                if record.user_ref in users:
-                    raise ValueError(f"场景 {key} 存在重复用户绑定")
-                users.add(record.user_ref)
+            if not record.user_ref:
+                raise ValueError(f"场景 {key} 存在空的用户绑定引用")
+            UserRef.decode(record.user_ref)
+            if record.user_ref in users:
+                raise ValueError(f"场景 {key} 存在重复用户绑定")
+            users.add(record.user_ref)
 
 
 class SceneStore:
@@ -118,56 +120,38 @@ class SceneStore:
 
     # ---- 绑定管理 ----
 
-    def bind(self, scene: SceneRef, user: UserRef, steam_id: str) -> BindResult:
-        """绑定或更新场景内用户的唯一个人主号，支持自动认领无主监听号。
+    def bind(
+        self,
+        scene: SceneRef,
+        user: UserRef,
+        steam_id: str,
+        *,
+        parent_scene: SceneRef | None = None,
+    ) -> BindResult:
+        """绑定或更新场景内用户的唯一个人 Steam 账号，并在有父级场景时同步记录。
 
         Returns:
-            ``bound`` 新增绑定；``updated`` 更新已有主号；``claimed`` 认领原监听号；
+            ``bound`` 新增绑定；``updated`` 更新已有绑定；
             ``occupied`` 目标 Steam ID 已被场景内其他成员绑定（未修改数据）。
         """
         user_key = user.encode()
         existing = self._get(scene)
         if existing is not None:
             by_steam = next((r for r in existing.binds if r.steam_id == steam_id), None)
-            if by_steam is not None and by_steam.user_ref not in (None, user_key):
+            if by_steam is not None and by_steam.user_ref != user_key:
                 return "occupied"
 
         with self._transaction():
             config = self._get_or_create(scene)
-            by_steam = next((r for r in config.binds if r.steam_id == steam_id), None)
+            if parent_scene is not None:
+                config.parent_scene_ref = parent_scene.encode()
             own = next((r for r in config.binds if r.user_ref == user_key), None)
-
-            if by_steam is not None and by_steam.user_ref is None:
-                if own is not None and own is not by_steam:
-                    config.binds.remove(own)
-                by_steam.user_ref = user_key
-                return "claimed"
-
             if own is not None:
                 own.steam_id = steam_id
                 return "updated"
 
             config.binds.append(BindRecord(steam_id=steam_id, user_ref=user_key))
             return "bound"
-
-    def add_watch(self, scene: SceneRef, steam_id: str) -> WatchResult:
-        """向场景追加独立监听号（user_ref=None）。
-
-        Returns:
-            ``added`` 新增监听号；``exists`` 无主监听号已存在；
-            ``occupied`` 已被群成员绑定。
-        """
-        existing = self._get(scene)
-        if existing is not None:
-            record = next((r for r in existing.binds if r.steam_id == steam_id), None)
-            if record is not None:
-                return "occupied" if record.user_ref is not None else "exists"
-
-        with self._transaction():
-            self._get_or_create(scene).binds.append(
-                BindRecord(steam_id=steam_id, user_ref=None)
-            )
-            return "added"
 
     def unbind(self, scene: SceneRef, target: UserRef | str) -> BindRecord | None:
         """按用户引用或 Steam ID 移除场景内绑定记录，返回被移除的记录。"""
@@ -184,6 +168,26 @@ class SceneStore:
         with self._transaction():
             config.binds.remove(record)
         return record
+
+    def unbind_by_parent(
+        self, parent_scene: SceneRef, user: UserRef
+    ) -> list[BindRecord]:
+        """按父级场景（如 Guild）批量移除其下所有子场景中指定用户的绑定，一次性原子落盘。"""
+        parent_key = parent_scene.encode()
+        user_key = user.encode()
+        targets: list[tuple[SceneConfig, BindRecord]] = []
+        for config in self.data.scenes.values():
+            if config.parent_scene_ref != parent_key:
+                continue
+            record = next((r for r in config.binds if r.user_ref == user_key), None)
+            if record is not None:
+                targets.append((config, record))
+        if not targets:
+            return []
+        with self._transaction():
+            for config, record in targets:
+                config.binds.remove(record)
+        return [record for _, record in targets]
 
     def get_bind(self, scene: SceneRef, user: UserRef) -> BindRecord | None:
         config = self._get(scene)

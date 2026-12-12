@@ -14,7 +14,7 @@ class Config(BaseModel):
     )
     steam_proxy: str | None = Field(default=None, description="HTTP 代理地址")
     steam_request_interval: int = Field(
-        default=60,
+        default=180,
         ge=30,
         description="Steam 状态轮询间隔（秒）",
     )

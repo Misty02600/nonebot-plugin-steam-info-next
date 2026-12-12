@@ -6,7 +6,9 @@ from pathlib import Path
 import pytest
 
 
-def test_scene_store_bind_watch_claim_and_reload(tmp_path: Path, identities) -> None:
+def test_scene_store_bind_parent_unbind_and_reload(tmp_path: Path, identities) -> None:
+    from nonebot_plugin_uniref import SceneKind, SceneRef, UserRef
+
     from nonebot_plugin_steam_info_next.infra.storage import SceneStore
 
     path = tmp_path / "groups.json"
@@ -23,54 +25,110 @@ def test_scene_store_bind_watch_claim_and_reload(tmp_path: Path, identities) -> 
     assert (
         store.bind(identities.qq, identities.user2, "76561198000000002") == "occupied"
     )
+    assert store.bind(identities.qq, identities.user2, "76561198000000003") == "bound"
 
-    # 管理员追加独立监听号、重复添加以及遇到真人已绑拒绝
-    assert store.add_watch(identities.qq, "76561198000000003") == "added"
-    assert store.add_watch(identities.qq, "76561198000000003") == "exists"
-    assert store.add_watch(identities.qq, "76561198000000002") == "occupied"
+    # QQ 群不落盘 parent_scene_ref；Discord 频道记录父级 Guild 引用且同 SteamID 跨平台不冲突
+    guild1 = SceneRef("Discord", SceneKind.GUILD, "9001")
+    guild2 = SceneRef("Discord", SceneKind.GUILD, "9002")
+    discord_other_guild_ch = SceneRef("Discord", SceneKind.CHANNEL_TEXT, "3001")
+    discord_user2 = UserRef("Discord", "43")
 
-    # 真人认领无主监听号：若本人有旧主号则替换旧主号
-    assert store.bind(identities.qq, identities.user2, "76561198000000004") == "bound"
-    assert store.bind(identities.qq, identities.user2, "76561198000000003") == "claimed"
-    claimed = store.get_bind(identities.qq, identities.user2)
-    assert claimed is not None
-    assert claimed.steam_id == "76561198000000003"
-    assert "76561198000000004" not in store.get_all_steam_ids(identities.qq)
-
-    # 再追加一个纯监听号，验证 user_ref=None 持久化与重载
-    assert store.add_watch(identities.qq, "76561198000000005") == "added"
-
-    # 同 ID 不同平台互不冲突
     assert (
-        store.bind(identities.discord, identities.discord_user, "76561198000000002")
+        store.bind(
+            identities.discord,
+            identities.discord_user,
+            "76561198000000002",
+            parent_scene=guild1,
+        )
         == "bound"
     )
-    assert store.get_all_steam_ids(identities.discord) == ["76561198000000002"]
+    assert (
+        store.bind(
+            identities.discord2,
+            identities.discord_user,
+            "76561198000000004",
+            parent_scene=guild1,
+        )
+        == "bound"
+    )
+    assert (
+        store.bind(
+            identities.discord,
+            discord_user2,
+            "76561198000000005",
+            parent_scene=guild1,
+        )
+        == "bound"
+    )
+    assert (
+        store.bind(
+            discord_other_guild_ch,
+            identities.discord_user,
+            "76561198000000006",
+            parent_scene=guild2,
+        )
+        == "bound"
+    )
+    assert store.get_all_steam_ids(identities.discord) == [
+        "76561198000000002",
+        "76561198000000005",
+    ]
+
+    saved_raw = json.loads(path.read_text(encoding="utf-8"))
+    assert "parent_scene_ref" not in saved_raw["scenes"][identities.qq.encode()]
+    assert (
+        saved_raw["scenes"][identities.discord.encode()]["parent_scene_ref"]
+        == guild1.encode()
+    )
 
     store.set_enabled(identities.qq, "play", False)
     assert not store.is_enabled(identities.qq, "play")
-    assert store.get_enabled_scenes("play") == [identities.discord]
+    assert set(store.get_enabled_scenes("play")) == {
+        identities.discord,
+        identities.discord2,
+        discord_other_guild_ch,
+    }
 
-    # 重新实例化后从磁盘无损还原（含 user_ref=None 的监听号）
+    # 重新实例化后从磁盘无损还原（含 parent_scene_ref）
     reloaded = SceneStore(path)
     assert not reloaded.is_enabled(identities.qq, "play")
-    binds = reloaded.get_binds(identities.qq)
-    assert len(binds) == 3
-    watch = next(r for r in binds if r.steam_id == "76561198000000005")
-    assert watch.user_ref is None
+    assert len(reloaded.get_binds(identities.qq)) == 2
+    assert (
+        reloaded.data.scenes[identities.discord.encode()].parent_scene_ref
+        == guild1.encode()
+    )
 
-    reloaded.set_enabled(identities.qq, "play", True)
-    assert reloaded.is_enabled(identities.qq, "play")
+    # unbind_by_parent 一次性清理 guild1 下所有子频道的 discord_user，不影响他人或其他服务器
+    removed_guild = reloaded.unbind_by_parent(guild1, identities.discord_user)
+    assert sorted(r.steam_id for r in removed_guild) == [
+        "76561198000000002",
+        "76561198000000004",
+    ]
+    assert reloaded.get_bind(identities.discord, identities.discord_user) is None
+    assert reloaded.get_bind(identities.discord2, identities.discord_user) is None
+    assert reloaded.get_bind(identities.discord, discord_user2) is not None
+    assert (
+        reloaded.get_bind(discord_other_guild_ch, identities.discord_user) is not None
+    )
+    assert reloaded.unbind_by_parent(guild1, identities.discord_user) == []
 
-    removed_user = reloaded.unbind(identities.qq, identities.user)
+    # 持久化校验：重新加载后已彻底移除
+    reloaded2 = SceneStore(path)
+    assert reloaded2.get_bind(identities.discord, identities.discord_user) is None
+    assert reloaded2.get_bind(identities.discord2, identities.discord_user) is None
+
+    reloaded2.set_enabled(identities.qq, "play", True)
+    assert reloaded2.is_enabled(identities.qq, "play")
+
+    removed_user = reloaded2.unbind(identities.qq, identities.user)
     assert removed_user is not None
     assert removed_user.steam_id == "76561198000000002"
-    assert reloaded.get_bind(identities.qq, identities.user) is None
+    assert reloaded2.get_bind(identities.qq, identities.user) is None
 
-    removed_watch = reloaded.unbind(identities.qq, "76561198000000005")
-    assert removed_watch is not None
-    assert removed_watch.user_ref is None
-    assert reloaded.unbind(identities.qq, "76561198000000005") is None
+    removed_by_id = reloaded2.unbind(identities.qq, "76561198000000003")
+    assert removed_by_id is not None
+    assert removed_by_id.user_ref == identities.user2.encode()
+    assert reloaded2.unbind(identities.qq, "76561198000000003") is None
 
 
 def test_scene_store_rejects_duplicate_steam_id_in_same_scene(
@@ -107,7 +165,7 @@ def test_scene_store_rejects_duplicate_steam_id_in_same_scene(
 
 
 def test_scene_store_rejects_invalid_schema_without_modifying_it(
-    tmp_path: Path,
+    tmp_path: Path, identities
 ) -> None:
     from nonebot_plugin_steam_info_next.infra.storage import SceneStore
 
@@ -118,6 +176,36 @@ def test_scene_store_rejects_invalid_schema_without_modifying_it(
     with pytest.raises(ValueError, match="Steam 配置文件格式无效"):
         SceneStore(path)
     assert path.read_bytes() == invalid_raw
+
+    # 缺少 user_ref（原无主监听号）或非法 parent_scene_ref 均拒绝加载
+    missing_user = json.dumps(
+        {
+            "version": 1,
+            "scenes": {
+                identities.qq.encode(): {
+                    "binds": [{"steam_id": "76561198000000001"}],
+                }
+            },
+        }
+    ).encode("utf-8")
+    path.write_bytes(missing_user)
+    with pytest.raises(ValueError, match="Steam 配置文件格式无效"):
+        SceneStore(path)
+
+    bad_parent = json.dumps(
+        {
+            "version": 1,
+            "scenes": {
+                identities.discord.encode(): {
+                    "parent_scene_ref": "not-a-valid-ref",
+                    "binds": [],
+                }
+            },
+        }
+    ).encode("utf-8")
+    path.write_bytes(bad_parent)
+    with pytest.raises(ValueError, match="Steam 配置文件格式无效"):
+        SceneStore(path)
 
 
 def test_scene_store_ignored_games_compat_and_crud(tmp_path: Path, identities) -> None:
@@ -132,7 +220,12 @@ def test_scene_store_ignored_games_compat_and_crud(tmp_path: Path, identities) -
                 "version": 1,
                 "scenes": {
                     scene_key: {
-                        "binds": [{"steam_id": "76561198000000001"}],
+                        "binds": [
+                            {
+                                "steam_id": "76561198000000001",
+                                "user_ref": identities.user.encode(),
+                            }
+                        ],
                     }
                 },
             }

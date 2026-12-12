@@ -56,7 +56,7 @@ def test_steam_info_state_tracks_start_change_stop_and_retains_active() -> None:
         format_play_changes,
     )
 
-    state = SteamInfoState(stop_confirm_count=1)
+    state = SteamInfoState()
     p1_idle = _summary("1", "Alice", game=None)
     p2_playing = _summary("2", "Bob", game="Balatro")
 
@@ -103,104 +103,6 @@ def test_steam_info_state_tracks_start_change_stop_and_retains_active() -> None:
     )
 
 
-def test_steam_info_state_stop_debounce_default_threshold() -> None:
-    from nonebot_plugin_steam_info_next.services import (
-        SteamInfoState,
-        format_play_changes,
-    )
-
-    state = SteamInfoState()
-    state.update([_summary("1", "Alice", game="Elden Ring")], now=1000)
-    playing = state.get_players(["1"])
-
-    # 默认阈值=2：首次未上报游戏时不触发停玩，并保留原开始时间
-    state.update([_summary("1", "Alice", game=None)], now=1600)
-    first_miss = state.get_players(["1"])
-    assert first_miss[0].summary.game_name == "Elden Ring"
-    assert first_miss[0].game_start_time == 1000
-    assert state.compare(playing, first_miss) == []
-
-    # 连续第 2 次缺失后正式确认停玩，且游玩时长按首次缺失时间（1600）结算而非 1660
-    state.update([_summary("1", "Alice", game=None)], now=1660)
-    stopped = state.get_players(["1"])
-    assert stopped[0].summary.game_name is None
-    assert stopped[0].game_start_time is None
-    assert stopped[0].game_end_time == 1600
-    diff_stop = state.compare(first_miss, stopped)
-    assert [entry.kind for entry in diff_stop] == ["stop"]
-    assert "玩了 10 分钟 Elden Ring 后不玩了" in format_play_changes(
-        diff_stop, now=1660
-    )
-
-
-def test_steam_info_state_stop_debounce_recovery_and_switch() -> None:
-    from nonebot_plugin_steam_info_next.services import SteamInfoState
-
-    state = SteamInfoState()
-    state.update(
-        [_summary("1", "Alice", game="Elden Ring")], active_ids={"1"}, now=1000
-    )
-    playing = state.get_players(["1"])
-
-    # 首次漏报不播报，随后恢复同款游戏延续原 game_start_time 且无误报
-    state.update([_summary("1", "Alice", game=None)], active_ids={"1"}, now=1300)
-    after_miss = state.get_players(["1"])
-    assert state.compare(playing, after_miss) == []
-
-    state.update(
-        [_summary("1", "Alice", game="Elden Ring")], active_ids={"1"}, now=1600
-    )
-    recovered = state.get_players(["1"])
-    assert recovered[0].summary.game_name == "Elden Ring"
-    assert recovered[0].game_start_time == 1000
-    assert state.compare(after_miss, recovered) == []
-
-    # 恢复后缺失计数已清零，再次单次缺失仍不触发停玩
-    state.update([_summary("1", "Alice", game=None)], active_ids={"1"}, now=1900)
-    second_single_miss = state.get_players(["1"])
-    assert second_single_miss[0].summary.game_name == "Elden Ring"
-    assert state.compare(recovered, second_single_miss) == []
-
-    # 缺失 1 轮后直接切新游戏，触发 change 并清零缺失计数
-    state.update(
-        [_summary("1", "Alice", game="Hollow Knight")], active_ids={"1"}, now=2200
-    )
-    switched = state.get_players(["1"])
-    assert switched[0].summary.game_name == "Hollow Knight"
-    assert switched[0].game_start_time == 2200
-    diff_change = state.compare(second_single_miss, switched)
-    assert [entry.kind for entry in diff_change] == ["change"]
-    assert diff_change[0].previous.summary.game_name == "Elden Ring"
-    assert diff_change[0].previous.game_start_time == 1000
-
-    # 切游戏后缺失计数已清零，紧接着单次缺失不会误判停玩
-    state.update([_summary("1", "Alice", game=None)], active_ids={"1"}, now=2500)
-    assert state.get_players(["1"])[0].summary.game_name == "Hollow Knight"
-
-
-def test_stop_confirm_count_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    from nonebot_plugin_steam_info_next.bot import runtime
-    from nonebot_plugin_steam_info_next.config import Config
-    from nonebot_plugin_steam_info_next.services import SteamInfoState
-
-    assert Config().steam_request_interval == 60
-    with pytest.raises(ValueError, match="stop_confirm_count"):
-        SteamInfoState(stop_confirm_count=0)
-
-    # 高频轮询（<=120 秒）自动启用 2 轮防抖；低频轮询（>120 秒）自动切为 1 轮确认
-    try:
-        for interval, expected in ((30, 2), (60, 2), (120, 2), (121, 1), (300, 1)):
-            runtime.get_steam_state.cache_clear()
-            monkeypatch.setattr(
-                runtime,
-                "get_config",
-                lambda i=interval: Config(steam_request_interval=i),
-            )
-            assert runtime.get_steam_state()._stop_confirm_count == expected
-    finally:
-        runtime.get_steam_state.cache_clear()
-
-
 async def test_build_friend_status_items_fetches_assets_and_maps_status() -> None:
     from nonebot_plugin_steam_info_next.services import build_friend_status_items
 
@@ -233,7 +135,7 @@ def test_filter_ignored_games_by_name_appid_and_transitions() -> None:
         format_play_changes,
     )
 
-    idle = TrackedPlayer(summary=_summary("1", "Alice", game=None), game_end_time=900)
+    idle = TrackedPlayer(summary=_summary("1", "Alice", game=None))
     tool_by_name = TrackedPlayer(
         summary=_summary("1", "Alice", game="Wallpaper Engine", game_id="431960"),
         game_start_time=1000,
@@ -241,7 +143,6 @@ def test_filter_ignored_games_by_name_appid_and_transitions() -> None:
     tool_by_appid = TrackedPlayer(
         summary=_summary("1", "Alice", game="Some Tool", game_id="993090"),
         game_start_time=1100,
-        game_end_time=950,
     )
     normal_game = TrackedPlayer(
         summary=_summary("1", "Alice", game="Elden Ring", game_id="1245620"),
@@ -250,14 +151,14 @@ def test_filter_ignored_games_by_name_appid_and_transitions() -> None:
 
     ignored = [" wallpaper engine ", "993090"]
 
-    # 未命中原样保留，命中按名称与 AppID 均清零游戏字段并保留 game_end_time
+    # 未命中原样保留，命中按名称与 AppID 均清零游戏字段
     filtered = filter_ignored_games([tool_by_name, tool_by_appid, normal_game], ignored)
     assert filtered[0].summary.game_name is None
     assert filtered[0].summary.game_id is None
     assert filtered[0].game_start_time is None
     assert filtered[1].summary.game_name is None
     assert filtered[1].summary.game_id is None
-    assert filtered[1].game_end_time == 950
+    assert filtered[1].game_start_time is None
     assert filtered[2] is normal_game
 
     # 1. 空闲 <-> 黑名单工具：均不播报
@@ -341,16 +242,15 @@ async def test_build_play_change_items_covers_three_states_dedups_backgrounds_an
                 game_start_time=2000,
             ),
         ),
-        # stop：拉取旧游戏 2379780 背景图（模拟拉取失败降级 None），时长优先按 game_end_time 结算
+        # stop：拉取旧游戏 2379780 背景图（模拟拉取失败降级 None），按当前时间戳结算游玩时长
         PlayChange(
             kind="stop",
             previous=TrackedPlayer(
                 summary=_summary("3", "Carol", game="Balatro", game_id="2379780"),
-                game_start_time=1000,
+                game_start_time=1400,
             ),
             current=TrackedPlayer(
                 summary=_summary("3", "Carol", game=None),
-                game_end_time=4600,
             ),
         ),
         # stop 且无 game_id / 无 game_start_time：不发背景请求并优雅降级文案
@@ -543,6 +443,7 @@ async def test_build_playtime_wall_counts_full_library_and_skips_unplayed() -> N
         fetch_avatar=AsyncMock(return_value=b"avatar"),
         fetch_avatar_frame=AsyncMock(return_value=b"frame"),
         get_perfect_game_ids=AsyncMock(return_value={"730"}),
+        prefetch_store_assets=AsyncMock(),
         fetch_game_portrait=AsyncMock(
             side_effect=lambda app_id: b"cover" if app_id == "730" else None
         ),
@@ -559,6 +460,7 @@ async def test_build_playtime_wall_counts_full_library_and_skips_unplayed() -> N
     )
     fake_client.fetch_avatar.assert_not_awaited()
     fake_client.get_perfect_game_ids.assert_not_awaited()
+    fake_client.prefetch_store_assets.assert_not_awaited()
     fake_client.fetch_game_portrait.assert_not_awaited()
 
     # 总游戏数与总时长按全量统计，拼图按 max_games 截断
@@ -585,6 +487,9 @@ async def test_build_playtime_wall_counts_full_library_and_skips_unplayed() -> N
         ("1245620", False, False),
     ]
     fake_client.get_perfect_game_ids.assert_awaited_once_with("1", ["730", "1245620"])
+    fake_client.prefetch_store_assets.assert_awaited_once_with(
+        ["730", "1245620"], cache_prefix="game_portrait"
+    )
 
 
 async def test_store_url_extraction_itad_config_and_card_owners_cap(
@@ -713,7 +618,8 @@ def test_config_env_parsing_and_numeric_bounds(
         assert cfg.steam_api_key == expected_keys
         assert cfg.steam_proxy == expected_proxy
 
-    # 数值下界校验
+    # 默认值 180 秒与下界 30 秒校验
+    assert Config().steam_request_interval == 180
     assert Config(steam_request_interval=30).steam_request_interval == 30
     with pytest.raises(ValidationError):
         Config(steam_request_interval=29)
@@ -725,13 +631,11 @@ def test_steam_state_prune_and_ignore_whitespace() -> None:
         filter_ignored_games,
     )
 
-    state = SteamInfoState(stop_confirm_count=2)
+    state = SteamInfoState()
     state.update([_summary("1", "Alice", game="Elden Ring")], now=1000)
-    # 正常第 1 次空状态被停玩防抖吸收，保留原在玩状态
-    state.update([_summary("1", "Alice", game=None)], active_ids={"1"}, now=1060)
     assert state.get_players(["1"])[0].summary.game_name == "Elden Ring"
 
-    # prune 同步清掉失活玩家的快照与防抖计数
+    # prune 清掉失活玩家的快照
     state.prune(set())
     assert state.get_players(["1"]) == []
 

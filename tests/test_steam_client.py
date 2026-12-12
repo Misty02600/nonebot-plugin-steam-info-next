@@ -307,6 +307,8 @@ async def test_fetch_game_background_prefers_hero_falls_back_to_header_and_cache
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
+        if "IStoreBrowseService" in url:
+            return httpx.Response(200, json={"response": {"store_items": []}})
         requested_urls.append(url)
         if "/1245620/library_hero.jpg" in url:
             return httpx.Response(200, content=hero_payload)
@@ -651,6 +653,9 @@ async def test_fetch_game_portrait_fallback_chain_and_perfect_games_batching(
                         }
                     )
             return httpx.Response(200, json={"response": {"games": games_resp}})
+
+        if "IStoreBrowseService" in url:
+            return httpx.Response(200, json={"response": {"store_items": []}})
 
         portrait_urls.append(url)
         if "/730/library_600x900_schinese.jpg" in url:
@@ -1321,5 +1326,407 @@ async def test_disk_cache_hardening_invalid_payloads_query_urls_and_prune(
         assert not stale_tmp.exists()
         assert mid_game.exists()
         assert broken.exists()
+    finally:
+        await client.aclose()
+
+
+async def test_get_player_profile_supports_animated_bg_frame_and_achievement_formats(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+        _parse_achievement_progress,
+    )
+
+    assert _parse_achievement_progress("121 项成就中的 121 项 45 项为稀有") == (
+        121,
+        121,
+    )
+    assert _parse_achievement_progress("15 项成就中的 4 项") == (4, 15)
+    assert _parse_achievement_progress("1,200 项成就中的 350 项") == (350, 1200)
+    assert _parse_achievement_progress("4 of 15 achievements") == (4, 15)
+    assert _parse_achievement_progress("12 / 26") == (12, 26)
+    assert _parse_achievement_progress("0 / 0") is None
+    assert _parse_achievement_progress("暂无成就") is None
+
+    animated_html = """
+    <html><head>
+      <title>Steam 社区 :: Misty</title>
+      <link rel="image_src" href="https://cdn.example.com/avatar.jpg" />
+    </head><body>
+      <div class="profile_animated_background">
+        <video playsinline autoplay muted loop poster="https://cdn.example.com/poster.jpg">
+          <source src="https://cdn.example.com/bg.webm" type="video/webm" />
+        </video>
+      </div>
+      <div class="profile_avatar_frame">
+        <picture>
+          <source media="(prefers-reduced-motion: reduce)" srcset="https://cdn.example.com/frame_static.png" />
+          <source srcset="https://cdn.example.com/frame_anim.png" />
+          <img src="https://cdn.example.com/frame_anim.png" />
+        </picture>
+      </div>
+      <div class="profile_summary">愿寂夜与暗影永存</div>
+      <div class="recentgame_quicklinks recentgame_recentplaytime">
+        <div>37.2 小时（过去 2 周）</div>
+      </div>
+      <div class="recent_game">
+        <div class="game_name">Dead Cells</div>
+        <img class="game_capsule" src="https://cdn.example.com/apps/588650/capsule.jpg" />
+        <div class="game_info_details">总时数 599 小时 最后运行日期：12 月 10 日</div>
+        <span class="game_info_achievement_summary">
+          <a class="whiteLink" href="#">121 项成就中的 121 项</a>
+          <span class="num_rare">45 项为稀有</span>
+        </span>
+        <div class="game_info_achievement"><img src="https://cdn.example.com/a1.jpg" /></div>
+        <div class="game_info_achievement"><img src="https://cdn.example.com/a2.jpg" /></div>
+        <div class="game_info_achievement"><img src="https://cdn.example.com/a3.jpg" /></div>
+        <div class="game_info_achievement"><img src="https://cdn.example.com/a4.jpg" /></div>
+        <div class="game_info_achievement"><img src="https://cdn.example.com/a5.jpg" /></div>
+        <div class="game_info_achievement"><img src="https://cdn.example.com/a6.jpg" /></div>
+        <div class="game_info_achievement plus_more">+116</div>
+      </div>
+      <div class="recent_game">
+        <div class="game_name">English Game</div>
+        <img class="game_capsule" src="https://cdn.example.com/apps/100/capsule.jpg" />
+        <div class="game_info_details">总时数 10 小时</div>
+        <span class="game_info_achievement_summary"><a href="#">4 of 15</a></span>
+      </div>
+      <div class="recent_game">
+        <div class="game_name">Legacy Game</div>
+        <img class="game_capsule" src="https://cdn.example.com/apps/200/capsule.jpg" />
+        <div class="game_info_details">总时数 5 小时 最后运行日期：10 月 1 日</div>
+        <span class="game_info_achievement_summary"><span class="ellipsis">12 / 26</span></span>
+      </div>
+    </body></html>
+    """
+    static_html = """
+    <html><head><title>Steam 社区 :: Bob</title></head><body>
+      <div class="profile_background_image_content" style="background-image: url( 'https://cdn.example.com/static_bg.jpg' );"></div>
+      <div class="profile_avatar_frame"><img src="https://cdn.example.com/frame_img_only.png" /></div>
+    </body></html>
+    """
+
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url.endswith("/profiles/76561198809377434"):
+            return httpx.Response(200, text=animated_html)
+        if url.endswith("/profiles/76561198000000002"):
+            return httpx.Response(200, text=static_html)
+        if url.endswith("poster.jpg"):
+            return httpx.Response(200, content=b"animated-poster-bytes")
+        if url.endswith("static_bg.jpg"):
+            return httpx.Response(200, content=b"static-bg-bytes")
+        if url.endswith("frame_static.png"):
+            return httpx.Response(200, content=b"static-frame-bytes")
+        if url.endswith("frame_img_only.png"):
+            return httpx.Response(200, content=b"img-frame-bytes")
+        if url.endswith("avatar.jpg"):
+            return httpx.Response(200, content=b"avatar-bytes")
+        if url.endswith("capsule.jpg"):
+            return httpx.Response(200, content=b"capsule-bytes")
+        if "/a" in url and url.endswith(".jpg"):
+            return httpx.Response(200, content=b"ach-icon")
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path)
+    try:
+        profile = await client.get_player_profile("76561198809377434")
+        assert profile.player_name == "Misty"
+        assert profile.background == b"animated-poster-bytes"
+        assert profile.avatar == b"avatar-bytes"
+        assert profile.avatar_frame == b"static-frame-bytes"
+        assert profile.recent_2_week_play_time == "37.2 小时（过去 2 周）"
+        assert len(profile.games) == 3
+
+        g0, g1, g2 = profile.games
+        assert (g0.completed_achievements, g0.total_achievements) == (121, 121)
+        # 仅抓取前 5 个成就图标，忽略第 6 个和 plus_more
+        assert len(g0.achievements) == 5
+        assert not any(url.endswith("a6.jpg") for url in requested_urls)
+        assert not any(url.endswith("frame_anim.png") for url in requested_urls)
+
+        assert (g1.completed_achievements, g1.total_achievements) == (4, 15)
+        assert g1.last_played == "当前正在游戏"
+        assert (g2.completed_achievements, g2.total_achievements) == (12, 26)
+
+        # 静态背景与仅含 <img> 的头像框同样可正常提取
+        static_profile = await client.get_player_profile("76561198000000002")
+        assert static_profile.background == b"static-bg-bytes"
+        assert static_profile.avatar_frame == b"img-frame-bytes"
+    finally:
+        await client.aclose()
+
+
+async def test_fetch_game_icon_prefers_browse_cdn_falls_back_to_community_and_caches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if "IStoreBrowseService" in url:
+            input_json = request.url.params.get("input_json", "")
+            if "504230" in input_json:
+                return httpx.Response(
+                    200,
+                    json={
+                        "response": {
+                            "store_items": [
+                                {
+                                    "appid": 504230,
+                                    "assets": {
+                                        "community_icon": "04cb7aa0b497a3962e6b1655b7fd81a2cc95d18b"
+                                    },
+                                }
+                            ]
+                        }
+                    },
+                )
+            if "413150" in input_json:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"response": {"store_items": []}})
+
+        if (
+            url
+            == "https://shared.fastly.steamstatic.com/community_assets/images/apps/504230/04cb7aa0b497a3962e6b1655b7fd81a2cc95d18b.jpg"
+        ):
+            return httpx.Response(200, content=b"celeste-icon-cdn")
+
+        if url == "https://steamcommunity.com/app/413150":
+            return httpx.Response(
+                200,
+                text='<div class="apphub_AppIcon"><img src="https://cdn.example.com/stardew.jpg"></div>',
+            )
+        if url == "https://cdn.example.com/stardew.jpg":
+            return httpx.Response(200, content=b"stardew-icon-fallback")
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path, cache_ttl=10)
+    try:
+        # 1. 优先经 IStoreBrowseService 取 community_icon 直连 CDN，不请求社区 HTML
+        icon = await client.fetch_game_icon("504230")
+        assert icon == b"celeste-icon-cdn"
+        assert not any("steamcommunity.com/app/504230" in u for u in calls)
+        cache_file = tmp_path / "game_icon_504230.png"
+        assert cache_file.read_bytes() == b"celeste-icon-cdn"
+
+        # 超过常规 TTL(10s) 但未超长 TTL(300s) 仍命中磁盘缓存且不被 prune 误删
+        mid_ts = time.time() - 60
+        os.utime(cache_file, (mid_ts, mid_ts))
+        await client.prune_expired_cache()
+        assert cache_file.exists()
+        before_cached = len(calls)
+        assert await client.fetch_game_icon("504230") == b"celeste-icon-cdn"
+        assert len(calls) == before_cached
+
+        # 2. IStoreBrowseService 失败时回退社区页 apphub_AppIcon 抓取
+        fallback = await client.fetch_game_icon("413150")
+        assert fallback == b"stardew-icon-fallback"
+        assert (
+            tmp_path / "game_icon_413150.png"
+        ).read_bytes() == b"stardew-icon-fallback"
+
+        # 3. 非法 AppID 直接返回 None，不发请求
+        before_invalid = len(calls)
+        assert await client.fetch_game_icon("../bad") is None
+        assert await client.fetch_game_icon("") is None
+        assert len(calls) == before_invalid
+    finally:
+        await client.aclose()
+
+
+async def test_store_assets_hashed_urls_cache_sharing_batch_prefetch_and_security(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+
+    from nonebot_plugin_steam_info_next.infra.steam_client import (
+        SteamAPIClient,
+        _build_community_icon_url,
+        _build_store_asset_url,
+    )
+
+    # 1. URL 模板与社区图标安全校验：拒绝目录穿越、非法协议、空白与反斜杠
+    valid_fmt = "steam/apps/4115450/${FILENAME}?t=1793261976"
+    assert (
+        _build_store_asset_url(valid_fmt, "abc123/header_schinese.jpg")
+        == "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4115450/abc123/header_schinese.jpg?t=1793261976"
+    )
+    assert (
+        _build_store_asset_url("https://cdn.example.com/${FILENAME}", "a/b.jpg")
+        == "https://cdn.example.com/a/b.jpg"
+    )
+    assert _build_store_asset_url(valid_fmt, "../secret.jpg") is None
+    assert _build_store_asset_url(valid_fmt, "%2e%2e/secret.jpg") is None
+    assert _build_store_asset_url(valid_fmt, "a\\b.jpg") is None
+    assert _build_store_asset_url(valid_fmt, "https://evil.test/x.jpg") is None
+    assert _build_store_asset_url("file:///etc/${FILENAME}", "passwd") is None
+    assert _build_store_asset_url("javascript:${FILENAME}", "alert(1)") is None
+    assert _build_store_asset_url("//evil.test/${FILENAME}", "x.jpg") is None
+    assert _build_store_asset_url("steam/apps/4115450/no_placeholder", "a.jpg") is None
+
+    assert (
+        _build_community_icon_url("4115450", "ce420dc4")
+        == "https://shared.fastly.steamstatic.com/community_assets/images/apps/4115450/ce420dc4.jpg"
+    )
+    assert _build_community_icon_url("4115450", "../bad") is None
+    assert _build_community_icon_url("4115450", "javascript:alert(1)") is None
+    assert _build_community_icon_url("4115450", "https://evil.test/../a.png") is None
+
+    # 2. 端到端测试：带哈希素材抓取、detail -> 4 类素材共享缓存、manifest 内降级、瞬时 503 不写空标记与批量预热
+    browse_batches: list[list[int]] = []
+    transient_fail_888 = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "appdetails" in url:
+            appid = request.url.params.get("appids", "")
+            if appid == "4115450":
+                return httpx.Response(
+                    200,
+                    json={
+                        "4115450": {
+                            "success": True,
+                            "data": {"name": "影之刃零", "is_free": False},
+                        }
+                    },
+                )
+            return httpx.Response(200, json={appid: {"success": False}})
+
+        if "GetNumberOfCurrentPlayers" in url:
+            return httpx.Response(
+                200, json={"response": {"result": 1, "player_count": 100}}
+            )
+
+        if "IStoreBrowseService" in url:
+            payload = json.loads(request.url.params["input_json"])
+            ids = [int(entry["appid"]) for entry in payload["ids"]]
+            browse_batches.append(ids)
+            if ids == [888] and transient_fail_888:
+                return httpx.Response(503)
+
+            items: list[dict[str, object]] = []
+            for aid in ids:
+                if aid == 4115450:
+                    items.append(
+                        {
+                            "appid": 4115450,
+                            "name": "影之刃零",
+                            "assets": {
+                                "asset_url_format": "steam/apps/4115450/${FILENAME}?t=1793261976",
+                                "header": "h1/header_schinese.jpg",
+                                "header_2x": "h1/header_schinese_2x.jpg",
+                                "main_capsule": "m1/capsule.jpg",
+                                "library_capsule": "p1/library_capsule_schinese.jpg",
+                                "library_hero": "b1/library_hero_schinese.jpg",
+                                "community_icon": "ce420dc458dd3d7af276f48fbaa44a05876760dc",
+                            },
+                        }
+                    )
+                elif aid == 50001:
+                    items.append(
+                        {
+                            "appid": 50001,
+                            "assets": {
+                                "asset_url_format": "steam/apps/50001/${FILENAME}",
+                                "header": "missing_h/header.jpg",
+                                "header_2x": "missing_h/header_2x.jpg",
+                                "main_capsule": "ok_m/main_capsule.jpg",
+                                "library_capsule": "missing_p/cap.jpg",
+                                "library_capsule_2x": "ok_p/cap_2x.jpg",
+                            },
+                        }
+                    )
+                elif aid == 888:
+                    items.append(
+                        {
+                            "appid": 888,
+                            "assets": {
+                                "asset_url_format": "steam/apps/888/${FILENAME}",
+                                "header": "ok_888/header.jpg",
+                            },
+                        }
+                    )
+                else:
+                    items.append(
+                        {
+                            "appid": aid,
+                            "assets": {
+                                "asset_url_format": f"steam/apps/{aid}/${{FILENAME}}",
+                                "library_capsule": f"h{aid}/batch_cap.jpg",
+                            },
+                        }
+                    )
+            return httpx.Response(200, json={"response": {"store_items": items}})
+
+        if "steam/apps/4115450/h1/header_schinese.jpg" in url:
+            return httpx.Response(200, content=b"pbz-header")
+        if "steam/apps/4115450/p1/library_capsule_schinese.jpg" in url:
+            return httpx.Response(200, content=b"pbz-portrait")
+        if "steam/apps/4115450/b1/library_hero_schinese.jpg" in url:
+            return httpx.Response(200, content=b"pbz-hero")
+        if "apps/4115450/ce420dc458dd3d7af276f48fbaa44a05876760dc.jpg" in url:
+            return httpx.Response(200, content=b"pbz-icon")
+        if "steam/apps/50001/ok_m/main_capsule.jpg" in url:
+            return httpx.Response(200, content=b"50001-main-capsule")
+        if "steam/apps/50001/ok_p/cap_2x.jpg" in url:
+            return httpx.Response(200, content=b"50001-cap-2x")
+        if "steam/apps/888/ok_888/header.jpg" in url:
+            return httpx.Response(200, content=b"888-recovered")
+        if "/batch_cap.jpg" in url:
+            return httpx.Response(200, content=b"batch-portrait")
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, handler)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path, cache_ttl=60)
+    try:
+        # fetch_store_game_detail 请求一次 IStoreBrowseService(include_assets=True) 后，
+        # 紧接着拉取 4115450 的 4 类素材全部直接复用同一缓存，0 次额外 IStoreBrowseService 请求
+        detail = await client.fetch_store_game_detail("4115450")
+        assert detail is not None
+        assert detail.name == "影之刃零"
+        assert browse_batches == [[4115450]]
+
+        assert await client.fetch_game_header("4115450") == b"pbz-header"
+        assert await client.fetch_game_portrait("4115450") == b"pbz-portrait"
+        assert await client.fetch_game_background("4115450") == b"pbz-hero"
+        assert await client.fetch_game_icon("4115450") == b"pbz-icon"
+        assert browse_batches == [[4115450]]
+
+        # manifest 内降级顺序：header -> header_2x -> main_capsule；library_capsule -> library_capsule_2x
+        assert await client.fetch_game_header("50001") == b"50001-main-capsule"
+        assert await client.fetch_game_portrait("50001") == b"50001-cap-2x"
+        assert browse_batches == [[4115450], [50001]]
+
+        # IStoreBrowseService 瞬时 503 + 旧直拼 404 不应写入 _none 空标记，恢复后立即拿到带哈希封面
+        assert await client.fetch_game_header("888") is None
+        assert not (tmp_path / "game_header_888_none").exists()
+        transient_fail_888 = False
+        assert await client.fetch_game_header("888") == b"888-recovered"
+
+        # prefetch_store_assets 跳过内存已缓存（4115450）和磁盘已有新鲜文件（90000），
+        # 将其余 52 个 AppID 自动按 50 + 2 分批预热，随后逐个拉取不再发额外 browse 请求
+        (tmp_path / "game_portrait_90000.jpg").write_bytes(b"disk-hit")
+        batch_ids = ["4115450", "90000", *[str(10000 + i) for i in range(52)]]
+        before_prefetch = len(browse_batches)
+        await client.prefetch_store_assets(batch_ids, cache_prefix="game_portrait")
+        new_batches = browse_batches[before_prefetch:]
+        assert sorted(len(b) for b in new_batches) == [2, 50]
+        assert all(4115450 not in b and 90000 not in b for b in new_batches)
+
+        after_prefetch = len(browse_batches)
+        assert await client.fetch_game_portrait("10000") == b"batch-portrait"
+        assert await client.fetch_game_portrait("10051") == b"batch-portrait"
+        assert await client.fetch_game_portrait("90000") == b"disk-hit"
+        assert len(browse_batches) == after_prefetch
     finally:
         await client.aclose()

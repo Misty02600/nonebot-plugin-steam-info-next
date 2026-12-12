@@ -40,8 +40,7 @@ from .matcher import (
 HELP_TEXT = """\
 Steam Info 命令列表：
 - steam [help]：查看帮助说明
-- steam bind <SteamID|好友代码>：绑定 Steam 账号
-- steam add <SteamID|好友代码>：添加 Steam 账号（仅管理员）
+- steam bind <SteamID|好友代码> [@用户]：绑定 Steam 账号（指定他人需管理员）
 - steam unbind [<@用户|SteamID|好友代码>]：解绑 Steam 账号（指定他人需管理员）
 - steam list：列出已绑定的 Steam 账号
 - steam check：查看当前群或频道的 Steam 好友状态图
@@ -73,9 +72,8 @@ async def list_binds_handle(refs: RefContext) -> None:
     for record in binds:
         player = players_by_id.get(record.steam_id)
         name = player.persona_name if player is not None else "未知玩家"
-        tag = " [监听]" if record.user_ref is None else ""
         code = to_friend_code(record.steam_id)
-        lines.append(f"- {name}{tag} | 好友代码 {code} | ID {record.steam_id}")
+        lines.append(f"- {name} | 好友代码 {code} | ID {record.steam_id}")
 
     await UniMessage("\n".join(lines)).finish()
 
@@ -198,7 +196,9 @@ async def game_handle(refs: RefContext, query: Match[UniMessage]) -> None:
         " ".join(query.result.extract_plain_text().split()) if query.available else ""
     )
     if not raw_text:
-        await UniMessage("未找到匹配的 Steam 游戏").finish()
+        await UniMessage(
+            "请输入游戏名或商店链接，格式：steam game <游戏名|商店链接>"
+        ).finish()
 
     client = get_steam_client()
     app_id = extract_store_app_id(raw_text)

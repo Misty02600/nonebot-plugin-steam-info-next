@@ -7,11 +7,13 @@ import json
 import re
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from html import unescape
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 import anyio
@@ -63,10 +65,15 @@ STEAM_GAME_PORTRAIT_URL = (
 STEAM_GAME_HEADER_URL = (
     "https://cdn.akamai.steamstatic.com/steam/apps/{app_id}/header.jpg"
 )
+STEAM_STORE_ASSET_BASE_URL = "https://shared.fastly.steamstatic.com/store_item_assets/"
+STEAM_COMMUNITY_ICON_URL = "https://shared.fastly.steamstatic.com/community_assets/images/apps/{app_id}/{icon_file}"
 _NONE_CACHE_SUFFIX = "none"
 _GAME_CACHE_TTL_MULTIPLIER = 30
 _STORE_INFO_TTL = 3600.0
 _STORE_INFO_FAIL_TTL = 300.0
+_STORE_ASSETS_TTL = 3600.0 * 6
+_STORE_ASSETS_FAIL_TTL = 300.0
+_STORE_BROWSE_BATCH_SIZE = 50
 _ITAD_UUID_TTL = 86400.0 * 7
 _ITAD_UUID_FAIL_TTL = 600.0
 _ITAD_PRICE_TTL = 3600.0
@@ -85,8 +92,15 @@ _API_BATCH_DELAY = 1.0
 _DEFAULT_CACHE_TTL = 86400
 _MAX_ASSET_CONCURRENCY = 4
 _DISK_CACHE_PRUNE_INTERVAL = 3600.0
-_GAME_CACHE_PREFIXES = ("game_bg_", "game_header_", "game_portrait_")
+_GAME_CACHE_PREFIXES = ("game_bg_", "game_header_", "game_portrait_", "game_icon_")
 _SAFE_CACHE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_ICON_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_BG_IMAGE_URL_RE = re.compile(
+    r"background-image:\s*url\(\s*['\"]?([^'\"\)\s]+)['\"]?\s*\)"
+)
+_ACH_ZH_RE = re.compile(r"(\d[\d,]*)\s*[项項]成就中的\s*(\d[\d,]*)\s*[项項]")
+_ACH_EN_RE = re.compile(r"(\d[\d,]*)\s+of\s+(\d[\d,]*)", re.IGNORECASE)
+_ACH_SLASH_RE = re.compile(r"(\d[\d,]*)\s*/\s*(\d[\d,]*)")
 
 
 def _url_digest(url: str) -> str:
@@ -206,6 +220,115 @@ class SteamAPIUnavailable(Exception):
     """Steam Web API 请求全部失败或返回异常响应结构。"""
 
 
+@dataclass(frozen=True, slots=True)
+class _StoreAssetManifest:
+    """IStoreBrowseService 返回的单款游戏官方素材 URL 清单。"""
+
+    header_urls: tuple[str, ...] = ()
+    portrait_urls: tuple[str, ...] = ()
+    background_urls: tuple[str, ...] = ()
+    icon_url: str | None = None
+
+
+def _has_unsafe_path_segment(path: str) -> bool:
+    """检查路径（含 URL 解码后）是否包含目录穿越段、空段或反斜杠。"""
+    if "\\" in path or any(ord(ch) < 32 for ch in path):
+        return True
+    decoded = unquote(path)
+    if "\\" in decoded or ".." in decoded.split("/"):
+        return True
+    parts = [seg for seg in path.split("/") if seg != ""]
+    return any(seg in (".", "..") for seg in parts)
+
+
+def _build_store_asset_url(asset_url_format: str, filename: str) -> str | None:
+    """按 IStoreBrowseService 的 asset_url_format 模板安全拼接官方素材 CDN URL。"""
+    fmt = asset_url_format.strip()
+    cleaned_file = filename.strip()
+    if (
+        not fmt
+        or "${FILENAME}" not in fmt
+        or not cleaned_file
+        or any(ch.isspace() or ord(ch) < 32 for ch in fmt)
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned_file)
+    ):
+        return None
+    if cleaned_file.startswith(("/", "\\")) or "://" in cleaned_file:
+        return None
+    if _has_unsafe_path_segment(cleaned_file.partition("?")[0]):
+        return None
+
+    rendered = fmt.replace("${FILENAME}", cleaned_file)
+    if rendered.startswith(("http://", "https://")):
+        parsed = urlsplit(rendered)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None
+        if _has_unsafe_path_segment(parsed.path):
+            return None
+        return rendered
+
+    if rendered.startswith(("/", "\\")) or "://" in rendered.partition("?")[0]:
+        return None
+    path_part = rendered.partition("?")[0]
+    if ":" in path_part.split("/", 1)[0]:
+        return None
+    if not path_part or _has_unsafe_path_segment(path_part):
+        return None
+    return f"{STEAM_STORE_ASSET_BASE_URL}{rendered}"
+
+
+def _build_community_icon_url(app_id: str, raw_icon: object) -> str | None:
+    """安全拼接 Steam 社区游戏图标官方 CDN URL。"""
+    if not isinstance(raw_icon, str):
+        return None
+    token = raw_icon.strip()
+    if not token or any(ch.isspace() or ord(ch) < 32 for ch in token):
+        return None
+    if token.startswith(("http://", "https://")):
+        parsed = urlsplit(token)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+            or _has_unsafe_path_segment(parsed.path)
+        ):
+            return None
+        return token
+    if not _SAFE_ICON_TOKEN_RE.match(token) or ".." in token:
+        return None
+    icon_file = token if "." in token else f"{token}.jpg"
+    return STEAM_COMMUNITY_ICON_URL.format(app_id=app_id, icon_file=icon_file)
+
+
+def _parse_store_asset_manifest(app_id: str, raw_assets: object) -> _StoreAssetManifest:
+    """解析 IStoreBrowseService 的 assets 字典为四类有序去重的素材 URL 清单。"""
+    if not isinstance(raw_assets, dict):
+        return _StoreAssetManifest()
+    raw_fmt = raw_assets.get("asset_url_format")
+    fmt = raw_fmt if isinstance(raw_fmt, str) else ""
+
+    def _collect(keys: tuple[str, ...]) -> tuple[str, ...]:
+        urls: list[str] = []
+        for key in keys:
+            raw_val = raw_assets.get(key)
+            if not isinstance(raw_val, str):
+                continue
+            built = _build_store_asset_url(fmt, raw_val)
+            if built is not None and built not in urls:
+                urls.append(built)
+        return tuple(urls)
+
+    return _StoreAssetManifest(
+        header_urls=_collect(("header", "header_2x", "main_capsule")),
+        portrait_urls=_collect(
+            ("library_capsule", "library_capsule_2x", "header", "header_2x")
+        ),
+        background_urls=_collect(
+            ("library_hero", "library_hero_2x", "header", "header_2x")
+        ),
+        icon_url=_build_community_icon_url(app_id, raw_assets.get("community_icon")),
+    )
+
+
 def _parse_player_summary(raw: dict[str, Any]) -> PlayerSummary | None:
     """将单条 Steam Web API 玩家字典解析为强类型 PlayerSummary。"""
     steam_id = raw.get("steamid")
@@ -237,6 +360,74 @@ def _extract_profile_description(html: str) -> str:
     text = re.sub(r"ː.*?ː", "", text)
     text = unescape(re.sub(r"<.*?>", "", text)).strip()
     return text or "No information given."
+
+
+def _extract_profile_background_url(soup: BeautifulSoup, html: str) -> str | None:
+    """提取 Steam 个人主页背景图 URL，兼容动态背景（video poster）与静态 background-image。"""
+    animated = soup.find("div", class_="profile_animated_background")
+    if isinstance(animated, Tag):
+        video = animated.find("video")
+        if isinstance(video, Tag):
+            poster = video.get("poster")
+            if isinstance(poster, str):
+                cleaned = poster.strip()
+                if cleaned.startswith(("http://", "https://")):
+                    return cleaned
+
+    for cls in ("profile_background_image_content", "has_profile_background"):
+        container = soup.find("div", class_=cls)
+        if isinstance(container, Tag):
+            style = container.get("style")
+            if isinstance(style, str) and (match := _BG_IMAGE_URL_RE.search(style)):
+                url = match.group(1).strip()
+                if url.startswith(("http://", "https://")):
+                    return url
+
+    if match := _BG_IMAGE_URL_RE.search(html):
+        url = match.group(1).strip()
+        if url.startswith(("http://", "https://")):
+            return url
+    return None
+
+
+def _extract_profile_avatar_frame_url(soup: BeautifulSoup) -> str | None:
+    """从个人主页 HTML 提取官方头像框 URL，优先选用静态 reduced-motion 版本。"""
+    frame_div = soup.find("div", class_="profile_avatar_frame")
+    if not isinstance(frame_div, Tag):
+        return None
+    for source in frame_div.find_all("source"):
+        if not isinstance(source, Tag):
+            continue
+        media = str(source.get("media") or "")
+        srcset = str(source.get("srcset") or "").strip()
+        if "prefers-reduced-motion" in media and srcset:
+            candidate = srcset.split(",", 1)[0].strip().split()[0]
+            if candidate.startswith(("http://", "https://")):
+                return candidate
+    img = frame_div.find("img")
+    if isinstance(img, Tag):
+        src = str(img.get("src") or "").strip()
+        if src.startswith(("http://", "https://")):
+            return src
+    return None
+
+
+def _parse_achievement_progress(text: str) -> tuple[int, int] | None:
+    """解析个人主页成就进度文本，兼容新版简中、英文 of 与旧版斜杠格式，返回 (已完成, 总数)。"""
+    # 新版简中/繁中格式顺序为「<total> 项成就中的 <completed> 项」
+    if match := _ACH_ZH_RE.search(text):
+        total = int(match.group(1).replace(",", ""))
+        completed = int(match.group(2).replace(",", ""))
+        return (completed, total) if total > 0 else None
+    if match := _ACH_EN_RE.search(text):
+        completed = int(match.group(1).replace(",", ""))
+        total = int(match.group(2).replace(",", ""))
+        return (completed, total) if total > 0 else None
+    if match := _ACH_SLASH_RE.search(text):
+        completed = int(match.group(1).replace(",", ""))
+        total = int(match.group(2).replace(",", ""))
+        return (completed, total) if total > 0 else None
+    return None
 
 
 def _parse_cents(raw: object) -> int | None:
@@ -392,6 +583,9 @@ class SteamAPIClient:
         self._last_disk_prune = time.monotonic()
         self._store_app_cache: _TTLCache[str, StoreAppInfo | None] = _TTLCache(
             maxsize=512
+        )
+        self._store_assets_cache: _TTLCache[str, _StoreAssetManifest | None] = (
+            _TTLCache(maxsize=2048)
         )
         self._perfect_game_cache: _TTLCache[tuple[str, str], bool] = _TTLCache(
             maxsize=2048
@@ -920,11 +1114,18 @@ class SteamAPIClient:
                 return data
         return None
 
-    async def _fetch_store_browse_item(self, app_id: str) -> dict[str, Any] | None:
+    async def _fetch_store_browse_item(
+        self, app_id: str, *, data_request: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
         query_payload = {
             "ids": [{"appid": int(app_id)}],
             "context": {"language": "schinese", "country_code": "CN"},
-            "data_request": {"include_reviews": True, "include_basic_info": True},
+            "data_request": data_request
+            or {
+                "include_reviews": True,
+                "include_basic_info": True,
+                "include_assets": True,
+            },
         }
         try:
             async with self._asset_semaphore:
@@ -945,8 +1146,130 @@ class SteamAPIClient:
             else None
         )
         if isinstance(items, list) and items and isinstance(items[0], dict):
-            return items[0]
+            item = items[0]
+            if isinstance(item.get("assets"), dict):
+                self._store_assets_cache.set(
+                    app_id,
+                    _parse_store_asset_manifest(app_id, item["assets"]),
+                    _STORE_ASSETS_TTL,
+                )
+            return item
         return None
+
+    async def _fetch_store_browse_assets_batch(self, batch: Sequence[str]) -> bool:
+        """批量查询 IStoreBrowseService 素材清单并写入内存缓存。
+
+        Returns:
+            ``True`` 表示本次查询未遭遇瞬时网络/服务端故障（含 200 正常返回或 404）；
+            ``False`` 表示网络异常、5xx/429 或非法 JSON，调用方不应写入永久空标记。
+        """
+        query_payload = {
+            "ids": [{"appid": int(app_id)} for app_id in batch],
+            "context": {"language": "schinese", "country_code": "CN"},
+            "data_request": {"include_assets": True},
+        }
+        try:
+            async with self._asset_semaphore:
+                response = await self._get_http().get(
+                    STEAM_STORE_BROWSE_URL,
+                    params={"input_json": json.dumps(query_payload)},
+                )
+            if response.status_code == 404:
+                return True
+            if response.status_code != 200:
+                return False
+            payload = response.json()
+        except Exception as exc:
+            logger.debug(f"批量请求 Steam IStoreBrowseService 素材清单失败: {exc!r}")
+            return False
+
+        body = payload.get("response") if isinstance(payload, dict) else None
+        if not isinstance(body, dict):
+            return False
+        raw_items = body.get("store_items")
+        found_ids: set[str] = set()
+        if isinstance(raw_items, list):
+            for entry in raw_items:
+                if not isinstance(entry, dict):
+                    continue
+                raw_appid = entry.get("appid")
+                if isinstance(raw_appid, bool) or raw_appid is None:
+                    continue
+                aid = str(raw_appid).strip()
+                if not aid:
+                    continue
+                assets = entry.get("assets")
+                if isinstance(assets, dict):
+                    self._store_assets_cache.set(
+                        aid,
+                        _parse_store_asset_manifest(aid, assets),
+                        _STORE_ASSETS_TTL,
+                    )
+                    found_ids.add(aid)
+
+        for aid in batch:
+            if aid not in found_ids:
+                self._store_assets_cache.set(aid, None, _STORE_ASSETS_FAIL_TTL)
+        return True
+
+    async def _get_store_assets_manifest(
+        self, app_id: str
+    ) -> tuple[_StoreAssetManifest | None, bool]:
+        """读取单款游戏的官方素材清单缓存，未命中时按需查询 IStoreBrowseService。"""
+        cached = self._store_assets_cache.get(app_id)
+        if not isinstance(cached, _MissingType):
+            return cached, True
+
+        lookup_ok = await self._fetch_store_browse_assets_batch([app_id])
+        if not lookup_ok:
+            return None, False
+        refreshed = self._store_assets_cache.get(app_id)
+        return (None if isinstance(refreshed, _MissingType) else refreshed), True
+
+    async def prefetch_store_assets(
+        self, app_ids: Sequence[str], *, cache_prefix: str | None = None
+    ) -> None:
+        """小批量预热 IStoreBrowseService 素材清单缓存，自动跳过内存或磁盘已命中的 AppID。"""
+        cleaned_ids = list(
+            dict.fromkeys(
+                cleaned
+                for raw_id in app_ids
+                if (cleaned := raw_id.strip())
+                and cleaned.isascii()
+                and cleaned.isdecimal()
+            )
+        )
+        uncached: list[str] = []
+        for app_id in cleaned_ids:
+            if not isinstance(self._store_assets_cache.get(app_id), _MissingType):
+                continue
+            if cache_prefix is not None and self._cache_dir is not None:
+                ext = "png" if cache_prefix == "game_icon" else "jpg"
+                cache_file = self._cache_path(f"{cache_prefix}_{app_id}.{ext}")
+                none_marker = self._cache_path(
+                    f"{cache_prefix}_{app_id}_{_NONE_CACHE_SUFFIX}"
+                )
+                if cache_file is not None and await self._is_cache_fresh(
+                    anyio.Path(cache_file), ttl=self._game_cache_ttl
+                ):
+                    continue
+                if none_marker is not None and await self._is_cache_fresh(
+                    anyio.Path(none_marker)
+                ):
+                    continue
+            uncached.append(app_id)
+
+        if not uncached:
+            return
+
+        batches = [
+            uncached[idx : idx + _STORE_BROWSE_BATCH_SIZE]
+            for idx in range(0, len(uncached), _STORE_BROWSE_BATCH_SIZE)
+        ]
+        await asyncio.gather(
+            *(self._fetch_store_browse_assets_batch(batch) for batch in batches),
+            return_exceptions=True,
+        )
 
     async def _fetch_current_players(self, app_id: str) -> int | None:
         try:
@@ -1384,52 +1707,70 @@ class SteamAPIClient:
         return await self._fetch_optional(frame_url, cache_file=cache_file)
 
     async def fetch_game_icon(self, app_id: str) -> bytes | None:
-        """获取 Steam 游戏社区图标字节。"""
-        cache_file = self._cache_path(f"game_icon_{app_id}.png")
+        """获取 Steam 游戏社区图标字节，共享 IStoreBrowseService 素材缓存，失败回退社区页抓取。"""
+        cleaned = app_id.strip()
+        if not cleaned or not (cleaned.isascii() and cleaned.isdecimal()):
+            return None
+
+        cache_file = self._cache_path(f"game_icon_{cleaned}.png")
         if cache_file is not None:
-            cached = await self._read_fresh_cache(cache_file)
+            cached = await self._read_fresh_cache(cache_file, ttl=self._game_cache_ttl)
             if cached is not None:
                 return cached
+
+        manifest, _ = await self._get_store_assets_manifest(cleaned)
+        if manifest is not None and manifest.icon_url is not None:
+            data = await self._fetch_optional(
+                manifest.icon_url, cache_file=cache_file, ttl=self._game_cache_ttl
+            )
+            if data is not None:
+                return data
 
         try:
             async with self._asset_semaphore:
                 response = await self._get_http().get(
-                    f"https://steamcommunity.com/app/{app_id}"
+                    f"https://steamcommunity.com/app/{cleaned}"
                 )
             if response.status_code != 200:
                 return None
         except Exception as exc:
-            logger.debug(f"获取 Steam 游戏 {app_id} 社区页面失败: {exc!r}")
+            logger.debug(f"获取 Steam 游戏 {cleaned} 社区页面失败: {exc!r}")
             return None
 
         match = re.search(
-            r'<div class="apphub_AppIcon"><img src="([^"]+)"', response.text
+            r'<div class="apphub_AppIcon"[^>]*>\s*<img[^>]+src="([^"]+)"',
+            response.text,
         )
         if match is None:
             return None
-        return await self._fetch_optional(match.group(1), cache_file=cache_file)
+        return await self._fetch_optional(
+            match.group(1), cache_file=cache_file, ttl=self._game_cache_ttl
+        )
 
     async def fetch_game_background(self, app_id: str) -> bytes | None:
-        """获取 Steam 游戏播报背景图，优先 library_hero.jpg，缺失时降级 header.jpg。
-
-        命中的背景图按较长 TTL 磁盘缓存（默认 30 天）；仅当两个来源均明确返回 404 时
-        写入常规 TTL 空标记缓存，网络或服务端异常不写空标记以便后续重试。
-        """
+        """获取 Steam 游戏播报背景图，优先官方带哈希 library_hero，再回退 header 与旧直拼路径。"""
         return await self._fetch_game_asset(
-            app_id, "game_bg", (STEAM_GAME_HERO_URL, STEAM_GAME_HEADER_URL)
+            app_id,
+            "game_bg",
+            "background_urls",
+            (STEAM_GAME_HERO_URL, STEAM_GAME_HEADER_URL),
         )
 
     async def fetch_game_header(self, app_id: str) -> bytes | None:
-        """获取 Steam 游戏商店横幅封面图（header.jpg），复用长 TTL 磁盘缓存与 404 空标记。"""
+        """获取 Steam 游戏商店横幅封面图，优先官方带哈希 header，再回退旧直拼 header.jpg。"""
         return await self._fetch_game_asset(
-            app_id, "game_header", (STEAM_GAME_HEADER_URL,)
+            app_id,
+            "game_header",
+            "header_urls",
+            (STEAM_GAME_HEADER_URL,),
         )
 
     async def fetch_game_portrait(self, app_id: str) -> bytes | None:
-        """获取 Steam 游戏 2:3 竖版海报，按简中竖版 -> 通用竖版 -> header.jpg 顺序降级并复用长 TTL 缓存。"""
+        """获取 Steam 游戏 2:3 竖版海报，优先官方带哈希 library_capsule，再回退 header 与旧路径。"""
         return await self._fetch_game_asset(
             app_id,
             "game_portrait",
+            "portrait_urls",
             (
                 STEAM_GAME_PORTRAIT_SC_URL,
                 STEAM_GAME_PORTRAIT_URL,
@@ -1438,9 +1779,13 @@ class SteamAPIClient:
         )
 
     async def _fetch_game_asset(
-        self, app_id: str, cache_prefix: str, url_templates: Sequence[str]
+        self,
+        app_id: str,
+        cache_prefix: str,
+        manifest_field: Literal["header_urls", "portrait_urls", "background_urls"],
+        fallback_templates: Sequence[str],
     ) -> bytes | None:
-        """按候选 URL 顺序拉取游戏静态图片，支持长 TTL 磁盘缓存与全 404 短 TTL 空标记。"""
+        """优先用 IStoreBrowseService 官方带哈希清单拉取素材，缺失时回退旧版直拼 URL。"""
         cleaned = app_id.strip()
         if not cleaned or not (cleaned.isascii() and cleaned.isdecimal()):
             return None
@@ -1455,9 +1800,21 @@ class SteamAPIClient:
         ):
             return None
 
-        all_not_found = True
-        for url_tpl in url_templates:
-            url = url_tpl.format(app_id=cleaned)
+        manifest, lookup_ok = await self._get_store_assets_manifest(cleaned)
+        manifest_urls: tuple[str, ...] = (
+            getattr(manifest, manifest_field) if manifest is not None else ()
+        )
+        candidate_urls = list(
+            dict.fromkeys(
+                [
+                    *manifest_urls,
+                    *(url_tpl.format(app_id=cleaned) for url_tpl in fallback_templates),
+                ]
+            )
+        )
+
+        all_not_found = lookup_ok
+        for url in candidate_urls:
             try:
                 async with self._asset_semaphore:
                     response = await self._get_http().get(url)
@@ -1510,27 +1867,41 @@ class SteamAPIClient:
         title_match = re.search(r"<title>Steam 社区 :: (.*?)</title>", html)
         player_name = unescape(title_match.group(1)) if title_match else "Unknown"
         description = _extract_profile_description(html)
+        soup = BeautifulSoup(html, "html.parser")
 
-        background: bytes | None = None
-        bg_match = re.search(r"background-image: url\( \'(.*?)\' \)", html)
-        if bg_match:
-            bg_url = bg_match.group(1)
-            background = await self._fetch_optional(
+        bg_url = _extract_profile_background_url(soup, html)
+        av_match = re.search(r'<link rel="image_src" href="(.*?)"', html)
+        av_url = av_match.group(1) if av_match else None
+        frame_url = _extract_profile_avatar_frame_url(soup)
+
+        async def _load_background() -> bytes | None:
+            if not bg_url:
+                return None
+            return await self._fetch_optional(
                 bg_url,
                 cache_file=self._cache_path(
                     f"background_{steam_id}_{_url_digest(bg_url)}.jpg"
                 ),
             )
 
-        avatar = self._default_avatar
-        av_match = re.search(r'<link rel="image_src" href="(.*?)"', html)
-        if av_match:
-            av_url = av_match.group(1)
-            avatar = await self._fetch_cached(
+        async def _load_avatar() -> bytes:
+            if not av_url:
+                return self._default_avatar
+            return await self._fetch_cached(
                 av_url,
                 self._default_avatar,
                 cache_file=self._cache_path(
                     f"profile_avatar_{steam_id}_{_url_digest(av_url)}.jpg"
+                ),
+            )
+
+        async def _load_avatar_frame() -> bytes | None:
+            if not frame_url:
+                return None
+            return await self._fetch_optional(
+                frame_url,
+                cache_file=self._cache_path(
+                    f"profile_frame_{steam_id}_{_url_digest(frame_url)}.img"
                 ),
             )
 
@@ -1539,20 +1910,26 @@ class SteamAPIClient:
             html,
         )
         recent_2_week = play_time_match.group(1) if play_time_match else None
-        games = await self._parse_recent_games(html)
+
+        background, avatar, avatar_frame, games = await asyncio.gather(
+            _load_background(),
+            _load_avatar(),
+            _load_avatar_frame(),
+            self._parse_recent_games(soup),
+        )
 
         return PlayerProfile(
             player_name=player_name,
             description=description,
             avatar=avatar,
+            avatar_frame=avatar_frame,
             background=background,
             recent_2_week_play_time=recent_2_week,
             games=games,
         )
 
-    async def _parse_recent_games(self, html: str) -> list[RecentGame]:
+    async def _parse_recent_games(self, soup: BeautifulSoup) -> list[RecentGame]:
         """解析个人主页 HTML 中的近期游玩列表并并发缓存封面与成就图标。"""
-        soup = BeautifulSoup(html, "html.parser")
         games: list[RecentGame] = []
 
         for game in soup.find_all("div", class_="recent_game"):
@@ -1567,19 +1944,36 @@ class SteamAPIClient:
                 else ""
             )
 
-            image_parts = image_url.split("/")
-            header_cache = (
-                self._cache_path(f"header_{image_parts[-2]}.jpg")
-                if len(image_parts) >= 2
-                else None
-            )
-            game_image = (
-                await self._fetch_cached(
-                    image_url, self._default_header, cache_file=header_cache
+            app_id: str | None = None
+            for candidate in (
+                *(
+                    str(link["href"])
+                    for link in game.find_all("a", href=True)
+                    if isinstance(link, Tag)
+                ),
+                image_url,
+            ):
+                if app_match := re.search(r"/(?:app|apps)/(\d+)(?:/|\?|$)", candidate):
+                    app_id = app_match.group(1)
+                    break
+
+            hd_header = await self.fetch_game_header(app_id) if app_id else None
+            if hd_header is not None:
+                game_image = hd_header
+            else:
+                image_parts = image_url.split("/")
+                header_cache = (
+                    self._cache_path(f"header_{image_parts[-2]}.jpg")
+                    if len(image_parts) >= 2
+                    else None
                 )
-                if image_url
-                else self._default_header
-            )
+                game_image = (
+                    await self._fetch_cached(
+                        image_url, self._default_header, cache_file=header_cache
+                    )
+                    if image_url
+                    else self._default_header
+                )
 
             details_el = game.find("div", class_="game_info_details")
             details_text = details_el.text.strip() if details_el else ""
@@ -1609,7 +2003,7 @@ class SteamAPIClient:
 
             achievements = list(
                 await asyncio.gather(
-                    *(self._fetch_achievement(name, url) for name, url in ach_specs)
+                    *(self._fetch_achievement(name, url) for name, url in ach_specs[:5])
                 )
             )
 
@@ -1617,14 +2011,11 @@ class SteamAPIClient:
             total: int | None = None
             summary = game.find("span", class_="game_info_achievement_summary")
             if isinstance(summary, Tag):
-                ellipsis = summary.find("span", class_="ellipsis")
-                if isinstance(ellipsis, Tag) and "/" in ellipsis.text:
-                    left, right = ellipsis.text.split("/", 1)
-                    try:
-                        completed = int(left.strip())
-                        total = int(right.strip())
-                    except ValueError:
-                        pass
+                parsed_progress = _parse_achievement_progress(
+                    summary.get_text(" ", strip=True)
+                )
+                if parsed_progress is not None:
+                    completed, total = parsed_progress
 
             games.append(
                 RecentGame(
@@ -1777,9 +2168,13 @@ class SteamAPIClient:
             await self.prune_expired_cache()
 
     async def _fetch_optional(
-        self, url: str, *, cache_file: Path | None = None
+        self,
+        url: str,
+        *,
+        cache_file: Path | None = None,
+        ttl: int | None = None,
     ) -> bytes | None:
-        data = await self._fetch_cached(url, b"", cache_file=cache_file)
+        data = await self._fetch_cached(url, b"", cache_file=cache_file, ttl=ttl)
         return data or None
 
     async def _fetch_cached(
@@ -1788,10 +2183,11 @@ class SteamAPIClient:
         default: bytes,
         *,
         cache_file: Path | None = None,
+        ttl: int | None = None,
     ) -> bytes:
         """获取远程二进制资源并支持 TTL 磁盘缓存，实际网络请求受总并发上限保护。"""
         if cache_file is not None:
-            cached = await self._read_fresh_cache(cache_file)
+            cached = await self._read_fresh_cache(cache_file, ttl=ttl)
             if cached is not None:
                 return cached
 

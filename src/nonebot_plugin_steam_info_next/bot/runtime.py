@@ -18,7 +18,6 @@ from ..services import SteamInfoState
 from .availability import SceneAvailability
 
 background_tasks: set[asyncio.Task[None]] = set()
-STOP_DEBOUNCE_MAX_INTERVAL = 120
 
 
 @cache
@@ -53,11 +52,7 @@ def get_steam_client() -> SteamAPIClient:
 
 @cache
 def get_steam_state() -> SteamInfoState:
-    # 高频轮询连续 2 轮确认停玩以防 Steam 瞬断；低频轮询直接 1 轮确认，避免拖长停玩延迟。
-    confirm_count = (
-        2 if get_config().steam_request_interval <= STOP_DEBOUNCE_MAX_INTERVAL else 1
-    )
-    return SteamInfoState(stop_confirm_count=confirm_count)
+    return SteamInfoState()
 
 
 @cache

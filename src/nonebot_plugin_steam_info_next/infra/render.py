@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import colorsys
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -35,7 +37,9 @@ FRIENDS_CARD_WIDTH = 400
 PLAY_CHANGE_CARD_WIDTH = 440
 OWNED_GAMES_CARD_WIDTH = 440
 STORE_GAME_CARD_WIDTH = 540
-PROFILE_CARD_WIDTH = 840
+PROFILE_CARD_WIDTH = 1920
+PROFILE_MIN_HEIGHT_DEFAULT = 1080
+PROFILE_MAX_ACHIEVEMENT_ICONS = 5
 WALL_UNIT_W = 36
 WALL_UNIT_H = 54
 WALL_GAP_X = 2
@@ -52,7 +56,177 @@ _STATIC_ICON_NAMES = (
     "zzz_gaming.png",
     "default_header_image.jpg",
     "perfect_ribbon.svg",
+    "bg_dots.png",
 )
+_PROFILE_THEME_SAMPLE_W = 48
+_PROFILE_THEME_SAMPLE_H = 27
+_DEFAULT_PROFILE_THEME: dict[str, str] = {
+    "panel_fallback_bg": "rgb(18, 25, 32)",
+    "grad_start": "rgba(38, 62, 82, 0.5)",
+    "grad_end": "rgba(24, 34, 44, 0.5)",
+    "ach_bg": "rgb(26, 40, 52)",
+    "bar_bg": "rgb(20, 31, 41)",
+    "bar_border": "rgb(10, 20, 32)",
+    "fill_top": "rgb(92, 134, 160)",
+    "fill_bot": "rgb(42, 62, 74)",
+}
+
+
+def _read_image_size(data: bytes) -> tuple[int, int] | None:
+    """从 PNG / JPEG / WebP 头部解析原始宽高，避免额外引入图像解码库。"""
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        return (w, h) if w > 0 and h > 0 else None
+
+    if len(data) >= 4 and data[:2] == b"\xff\xd8":
+        pos = 2
+        while pos + 4 <= len(data):
+            if data[pos] != 0xFF:
+                break
+            while pos < len(data) and data[pos] == 0xFF:
+                pos += 1
+            if pos >= len(data):
+                break
+            marker = data[pos]
+            pos += 1
+            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if pos + 2 > len(data):
+                break
+            seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > len(data):
+                break
+            if marker in (
+                0xC0,
+                0xC1,
+                0xC2,
+                0xC3,
+                0xC5,
+                0xC6,
+                0xC7,
+                0xC9,
+                0xCA,
+                0xCB,
+                0xCD,
+                0xCE,
+                0xCF,
+            ):
+                if pos + 7 <= len(data):
+                    h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                    return (w, h) if w > 0 and h > 0 else None
+                break
+            pos += seg_len
+        return None
+
+    if len(data) >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X":
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8L":
+            bits = struct.unpack("<I", data[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return (w, h) if w > 0 and h > 0 else None
+    return None
+
+
+def _derive_profile_theme_from_rgba(
+    rgba: bytes, width: int, height: int
+) -> dict[str, str]:
+    """按旧版 draw.py HSV 规则从采样像素提取个人主页渐变条、成就底栏与进度条主题色。"""
+    expected = width * height * 4
+    if len(rgba) < expected or width <= 0 or height <= 0:
+        return dict(_DEFAULT_PROFILE_THEME)
+
+    hsv_pixels: list[tuple[int, int, int, tuple[int, int, int]]] = []
+    center_r = center_g = center_b = center_count = 0
+    x_start, x_end = width // 4, width - width // 4
+
+    for y in range(height):
+        row_offset = y * width * 4
+        for x in range(width):
+            idx = row_offset + x * 4
+            r, g, b = rgba[idx], rgba[idx + 1], rgba[idx + 2]
+            if x_start <= x < x_end:
+                center_r += r
+                center_g += g
+                center_b += b
+                center_count += 1
+            h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+            hsv_pixels.append(
+                (round(h * 255), round(s * 255), round(v * 255), (r, g, b))
+            )
+
+    if not hsv_pixels:
+        return dict(_DEFAULT_PROFILE_THEME)
+
+    threshold = 100
+    vivid = [p for p in hsv_pixels if p[1] > threshold]
+    while len(vivid) < 10 and threshold > 0:
+        threshold = max(0, threshold - 10)
+        vivid = [p for p in hsv_pixels if p[1] > threshold]
+    if not vivid:
+        vivid = hsv_pixels
+
+    brightest = max(vivid, key=lambda p: p[2])
+    darkest = min(vivid, key=lambda p: p[2])
+    if abs(brightest[0] - darkest[0]) < 30:
+        others = [p for p in vivid if p[0] != brightest[0]]
+        if others:
+            darkest = min(others, key=lambda p: p[2])
+
+    b_rgb = tuple(max(0, c - 30) for c in brightest[3])
+    d_rgb = tuple(min(255, c + 30) for c in darkest[3])
+
+    ah, as_, av = colorsys.rgb_to_hsv(
+        b_rgb[0] / 255.0, b_rgb[1] / 255.0, b_rgb[2] / 255.0
+    )
+    # 极暗点阵背景（如 bg_dots.png）降采样后亮度偏低，保持原色相并略提下限确保进度条与底栏清晰可见。
+    if av < 0.32:
+        av = 0.32
+        b_rgb = tuple(round(c * 255) for c in colorsys.hsv_to_rgb(ah, as_, av))
+    ach_rgb = tuple(
+        round(c * 255) for c in colorsys.hsv_to_rgb(ah, as_ * 0.85, av * 0.6)
+    )
+
+    ph, ps, pv = colorsys.rgb_to_hsv(
+        ach_rgb[0] / 255.0, ach_rgb[1] / 255.0, ach_rgb[2] / 255.0
+    )
+    bar_bg = tuple(round(c * 255) for c in colorsys.hsv_to_rgb(ph, ps, pv * 0.8))
+    bar_border = tuple(max(0, c - 20) for c in ach_rgb)
+    fill_top = tuple(
+        min(255, round(c * 255))
+        for c in colorsys.hsv_to_rgb(ph, ps / 2, min(1.0, pv * 2.5))
+    )
+    fill_bot = tuple(
+        min(255, round(c * 255)) for c in colorsys.hsv_to_rgb(ph, ps / 2, pv)
+    )
+
+    if center_count > 0:
+        panel_bg = (
+            round(center_r / center_count * 0.7),
+            round(center_g / center_count * 0.7),
+            round(center_b / center_count * 0.7),
+        )
+    else:
+        panel_bg = (18, 25, 32)
+
+    return {
+        "panel_fallback_bg": f"rgb({panel_bg[0]}, {panel_bg[1]}, {panel_bg[2]})",
+        "grad_start": f"rgba({b_rgb[0]}, {b_rgb[1]}, {b_rgb[2]}, 0.5)",
+        "grad_end": f"rgba({d_rgb[0]}, {d_rgb[1]}, {d_rgb[2]}, 0.5)",
+        "ach_bg": f"rgb({ach_rgb[0]}, {ach_rgb[1]}, {ach_rgb[2]})",
+        "bar_bg": f"rgb({bar_bg[0]}, {bar_bg[1]}, {bar_bg[2]})",
+        "bar_border": f"rgb({bar_border[0]}, {bar_border[1]}, {bar_border[2]})",
+        "fill_top": f"rgb({fill_top[0]}, {fill_top[1]}, {fill_top[2]})",
+        "fill_bot": f"rgb({fill_bot[0]}, {fill_bot[1]}, {fill_bot[2]})",
+    }
 
 
 def format_wall_playtime(minutes: int) -> str:
@@ -243,7 +417,11 @@ def build_price_chart_svg(
     )
     if reg is not None and reg > 0:
         legend_parts.append(f"原价 {_format_yuan_compact(reg)}")
-    hist_low = history.lowest_price if history.lowest_price is not None else low_price
+    hist_low = (
+        min(history.lowest_price, low_price)
+        if history.lowest_price is not None
+        else low_price
+    )
     legend_parts.append(f"史低 {_format_yuan_compact(hist_low)}")
     return svg.encode("utf-8"), x_labels, " · ".join(legend_parts)
 
@@ -376,6 +554,35 @@ class SteamCardRenderer:
             )
             for name in _STATIC_ICON_NAMES
         ]
+        self._default_bg_bytes = (ICONS_DIR / "bg_dots.png").read_bytes()
+        self._default_bg_theme: dict[str, str] | None = None
+
+    def _extract_profile_theme_sync(self, bg_bytes: bytes | None) -> dict[str, str]:
+        """用 takumi-py 将背景图降采样为极小原始 RGBA 缓冲并提取主题色。"""
+        if bg_bytes is None:
+            if self._default_bg_theme is None:
+                self._default_bg_theme = self._extract_profile_theme_sync(
+                    self._default_bg_bytes
+                )
+            return self._default_bg_theme
+
+        try:
+            rgba = self._renderer.render_html(
+                f'<img src="img://bg-sample" style="width:{_PROFILE_THEME_SAMPLE_W}px;'
+                f'height:{_PROFILE_THEME_SAMPLE_H}px;object-fit:cover;display:block;"/>',
+                width=_PROFILE_THEME_SAMPLE_W,
+                height=_PROFILE_THEME_SAMPLE_H,
+                format="raw",
+                images=[
+                    ImageResource(src="img://bg-sample", data=bg_bytes, cache="none")
+                ],
+            )
+        except Exception as exc:
+            logger.debug(f"采样个人主页背景主题色失败，回退默认色板: {exc!r}")
+            return dict(_DEFAULT_PROFILE_THEME)
+        return _derive_profile_theme_from_rgba(
+            rgba, _PROFILE_THEME_SAMPLE_W, _PROFILE_THEME_SAMPLE_H
+        )
 
     def _render_sync(
         self,
@@ -426,7 +633,13 @@ class SteamCardRenderer:
         gaming_items.sort(
             key=lambda x: ((x.game_name or "").casefold(), x.name.casefold())
         )
-        online_items.sort(key=lambda x: (x.personastate, x.name.casefold()))
+        # 与旧版 draw_friends_status 一致：在线组按 1, 2, 4, 5, 6, 3（离开排末尾）排序
+        online_items.sort(
+            key=lambda x: (
+                7 if x.personastate == 3 else x.personastate,
+                x.name.casefold(),
+            )
+        )
         offline_items.sort(key=lambda x: x.name.casefold())
 
         def build_rows(
@@ -484,9 +697,6 @@ class SteamCardRenderer:
                         "avatar_frame_src": frame_src,
                         "game_icon_src": game_icon_src,
                         "badge_src": badge_src,
-                        "bar_class": ""
-                        if style == "offline"
-                        else f"accent-bar-{style}",
                         "name_class": f"name-{style}",
                         "detail_class": f"detail-{style}",
                         "display_name": item.name,
@@ -496,7 +706,11 @@ class SteamCardRenderer:
             return rows
 
         sections = [
-            {"title": title, "rows": build_rows(items, gaming_layout=gaming_layout)}
+            {
+                "title": title,
+                "count_text": None if gaming_layout else f"({len(items)})",
+                "rows": build_rows(items, gaming_layout=gaming_layout),
+            }
             for title, items, gaming_layout in (
                 ("游戏中", gaming_items, True),
                 ("在线好友", online_items, False),
@@ -620,16 +834,34 @@ class SteamCardRenderer:
     async def render_player_profile(
         self, profile: PlayerProfile, friend_code: str
     ) -> bytes:
-        """渲染单个 Steam 玩家的个人主页卡片并返回 PNG 字节。"""
+        """按旧版 Steam 宽屏个人主页风格渲染卡片并返回 PNG 字节（无背景时使用 bg_dots.png）。"""
         dynamic_images: list[ImageResource] = [
             ImageResource(src="img://profile-avatar", data=profile.avatar, cache="none")
         ]
-        background_src: str | None = None
+        avatar_frame_src: str | None = None
+        if profile.avatar_frame is not None:
+            avatar_frame_src = "img://profile-avatar-frame"
+            dynamic_images.append(
+                ImageResource(
+                    src=avatar_frame_src, data=profile.avatar_frame, cache="none"
+                )
+            )
+
         if profile.background is not None:
             background_src = "img://profile-bg"
             dynamic_images.append(
                 ImageResource(src=background_src, data=profile.background, cache="none")
             )
+            bg_size = _read_image_size(profile.background)
+        else:
+            background_src = "asset://bg_dots.png"
+            bg_size = _read_image_size(self._default_bg_bytes)
+
+        if bg_size is not None and bg_size[0] > 0:
+            scaled_h = round(bg_size[1] * PROFILE_CARD_WIDTH / bg_size[0])
+            min_height = min(1280, max(960, scaled_h))
+        else:
+            min_height = PROFILE_MIN_HEIGHT_DEFAULT
 
         games: list[dict[str, Any]] = []
         for g_idx, game in enumerate(profile.games):
@@ -638,7 +870,9 @@ class SteamCardRenderer:
                 ImageResource(src=header_src, data=game.game_image, cache="none")
             )
             ach_srcs: list[str] = []
-            for a_idx, ach in enumerate(game.achievements[:8]):
+            for a_idx, ach in enumerate(
+                game.achievements[:PROFILE_MAX_ACHIEVEMENT_ICONS]
+            ):
                 ach_src = f"img://ach-{g_idx}-{a_idx}"
                 dynamic_images.append(
                     ImageResource(src=ach_src, data=ach.image, cache="none")
@@ -650,9 +884,11 @@ class SteamCardRenderer:
             if completed is not None and total is not None and total > 0:
                 has_achievements = True
                 percent = min(100, round(completed * 100 / total))
+                overflow_count = max(0, completed - len(ach_srcs)) if ach_srcs else 0
             else:
                 has_achievements = False
                 percent = 0
+                overflow_count = 0
             games.append(
                 {
                     "header_src": header_src,
@@ -663,27 +899,34 @@ class SteamCardRenderer:
                     "completed": completed or 0,
                     "total": total or 0,
                     "percent": percent,
+                    "overflow_count": overflow_count,
                     "achievement_srcs": ach_srcs,
                 }
             )
 
-        context = {
-            "background_src": background_src,
-            "avatar_src": "img://profile-avatar",
-            "player_name": profile.player_name,
-            "friend_code": friend_code,
-            "description": profile.description,
-            "recent_2_week_play_time": profile.recent_2_week_play_time,
-            "games": games,
-        }
-        return await asyncio.to_thread(
-            self._render_sync,
-            "player_status.html",
-            context,
-            width=PROFILE_CARD_WIDTH,
-            dynamic_images=dynamic_images,
-            device_pixel_ratio=1.5,
-        )
+        def _render_with_theme() -> bytes:
+            theme = self._extract_profile_theme_sync(profile.background)
+            context = {
+                "background_src": background_src,
+                "min_height": min_height,
+                "theme": theme,
+                "avatar_src": "img://profile-avatar",
+                "avatar_frame_src": avatar_frame_src,
+                "player_name": profile.player_name,
+                "friend_code": friend_code,
+                "description": profile.description,
+                "recent_2_week_play_time": profile.recent_2_week_play_time,
+                "games": games,
+            }
+            return self._render_sync(
+                "player_status.html",
+                context,
+                width=PROFILE_CARD_WIDTH,
+                dynamic_images=dynamic_images,
+                device_pixel_ratio=1.5,
+            )
+
+        return await asyncio.to_thread(_render_with_theme)
 
     async def render_playtime_wall(self, wall: PlaytimeWallData) -> bytes:
         """渲染小黑盒风竖版 Steam 游玩时长拼图墙并返回 PNG 字节。"""
@@ -888,17 +1131,24 @@ class SteamCardRenderer:
             },
         ]
         if history is not None and history.lowest_price is not None:
+            effective_lowest = (
+                current_yuan
+                if hist_badge_new and current_yuan is not None
+                else history.lowest_price
+            )
+            effective_lowest_ts = now_ts if hist_badge_new else history.lowest_timestamp
+
             hist_label = "国区史低"
-            if history.lowest_timestamp is not None:
+            if effective_lowest_ts is not None:
                 ym = (
-                    datetime.fromtimestamp(history.lowest_timestamp, tz=UTC)
+                    datetime.fromtimestamp(effective_lowest_ts, tz=UTC)
                     .astimezone()
                     .strftime("%Y-%m")
                 )
                 hist_label = f"国区史低 · {ym}"
             metrics.append(
                 {
-                    "value": f"¥{history.lowest_price:.2f}",
+                    "value": f"¥{effective_lowest:.2f}",
                     "value_class": "store-metric-value-hist",
                     "label": hist_label,
                 }

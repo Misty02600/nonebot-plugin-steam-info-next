@@ -445,12 +445,10 @@ async def test_run_cycle_partial_batch_failure_retains_previous_players(
     assert "不玩了" not in sent_text
 
 
-async def test_run_cycle_stop_debounce_and_immediate_mode(
+async def test_run_cycle_broadcasts_change_and_stop_immediately(
     task_rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from nonebot_plugin_uninfo import SceneType
-
-    from nonebot_plugin_steam_info_next.services import SteamInfoState
 
     r = task_rig
     r.store.bind(r.refs.qq, r.refs.user, "steam-1")
@@ -463,7 +461,7 @@ async def test_run_cycle_stop_debounce_and_immediate_mode(
     )
     await r.availability.initialize(r.qq)
 
-    # 默认阈值=2：建立基线为游玩 Elden Ring
+    # 建立基线为游玩 Elden Ring
     r.client.get_player_summaries.return_value = [
         _summary("steam-1", game="Elden Ring")
     ]
@@ -471,26 +469,12 @@ async def test_run_cycle_stop_debounce_and_immediate_mode(
     r.qq_send.assert_not_awaited()
     initial_start_time = r.tasks.baselines[r.refs.qq].players[0].game_start_time
 
-    # 首次漏报不播报停玩，且基线保留原在玩状态与开始时间
-    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
-    await r.tasks.run_cycle()
-    r.qq_send.assert_not_awaited()
-    assert r.tasks.baselines[r.refs.qq].players[0].summary.game_name == "Elden Ring"
-    assert r.tasks.baselines[r.refs.qq].players[0].game_start_time == initial_start_time
-
-    # 中间恢复同款游戏：延续原 game_start_time，不触发任何播报
-    r.client.get_player_summaries.return_value = [
-        _summary("steam-1", game="Elden Ring")
-    ]
+    # 持续游玩同款游戏：延续原 game_start_time，不触发播报
     await r.tasks.run_cycle()
     r.qq_send.assert_not_awaited()
     assert r.tasks.baselines[r.refs.qq].players[0].game_start_time == initial_start_time
 
-    # 缺失 1 轮后直接切新游戏：播报 change
-    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
-    await r.tasks.run_cycle()
-    r.qq_send.assert_not_awaited()
-
+    # 切新游戏：立即播报 change
     r.client.get_player_summaries.return_value = [
         _summary("steam-1", game="Hollow Knight")
     ]
@@ -500,34 +484,14 @@ async def test_run_cycle_stop_debounce_and_immediate_mode(
     assert "Elden Ring" in change_text
     assert "Hollow Knight" in change_text
 
-    # 连续 2 次缺失后才播报停玩
+    # 停玩：首次缺失即立即播报停玩
     r.qq_send.reset_mock()
     r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
-    await r.tasks.run_cycle()
-    r.qq_send.assert_not_awaited()
-
     await r.tasks.run_cycle()
     r.qq_send.assert_awaited_once()
     stop_text = str(r.qq_send.await_args.kwargs["message"])
     assert "Hollow Knight" in stop_text
     assert "不玩了" in stop_text
-
-    # 阈值=1：首次缺失即立即播报停玩
-    immediate_state = SteamInfoState(stop_confirm_count=1)
-    monkeypatch.setattr(r.tasks, "get_steam_state", lambda: immediate_state)
-    r.tasks.baselines.clear()
-    r.qq_send.reset_mock()
-
-    r.client.get_player_summaries.return_value = [_summary("steam-1", game="Balatro")]
-    await r.tasks.run_cycle()
-    r.qq_send.assert_not_awaited()
-
-    r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
-    await r.tasks.run_cycle()
-    r.qq_send.assert_awaited_once()
-    immediate_text = str(r.qq_send.await_args.kwargs["message"])
-    assert "Balatro" in immediate_text
-    assert "不玩了" in immediate_text
 
 
 async def test_broadcast_ignored_games_per_scene_isolation(
@@ -777,6 +741,7 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
     task_rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from nonebot_plugin_uninfo import SceneType
+    from nonebot_plugin_uniref import UserRef
 
     from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIUnavailable
     from nonebot_plugin_steam_info_next.models import OwnedGame, StoreAppInfo
@@ -786,7 +751,7 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
     r.config.steam_broadcast_type = "none"
     r.store.bind(r.refs.qq, r.refs.user, "steam-1")
     r.store.bind(r.refs.qq, r.refs.user2, "steam-private")
-    r.store.add_watch(r.refs.qq, "steam-down")
+    r.store.bind(r.refs.qq, UserRef("QQClient", "44"), "steam-down")
     r.store.set_enabled(r.refs.qq, "play", False)
     r.store.add_ignored_game(r.refs.qq, "1245620")
     r.store.bind(r.refs.qq2, r.refs.user, "steam-1")
@@ -906,7 +871,7 @@ async def test_owned_games_cycle_independent_image_only_demo_filter_and_fallback
     assert not any(seg.type == "image" for seg in fallback_msg)
 
 
-async def test_disconnect_prunes_stale_state_and_reconnect_does_not_advance_debounce(
+async def test_disconnect_prunes_stale_state_and_reconnect_shares_state(
     task_rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from nonebot_plugin_uninfo import SceneType
@@ -923,7 +888,7 @@ async def test_disconnect_prunes_stale_state_and_reconnect_does_not_advance_debo
         ),
     )
 
-    # 1. 单平台在玩期间断线，离线期间停玩后重连：不因陈旧防抖状态误报停玩
+    # 1. 单平台在玩期间断线，离线期间停玩后重连：不因陈旧状态误报停玩
     r.bots.pop(r.discord.self_id)
     r.client.get_player_summaries.return_value = [
         _summary("steam-1", game="Elden Ring")
@@ -936,15 +901,14 @@ async def test_disconnect_prunes_stale_state_and_reconnect_does_not_advance_debo
     r.bots.pop(r.qq.self_id)
     assert r.state.get_players(["steam-1"]) == []
 
-    # 重连后玩家已停玩：首轮轮询静默建立空状态基线，下一轮也不应误报停玩
+    # 重连后玩家已停玩：首轮轮询静默建立空状态基线，不误报停玩
     r.bots[r.qq.self_id] = r.qq
     r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
     await r.tasks.initialize_bot(r.qq)
     await r.tasks.run_cycle()
-    await r.tasks.run_cycle()
     r.qq_send.assert_not_awaited()
 
-    # 2. 多平台共享玩家在玩时，第二平台重连不发额外请求也不推进停玩防抖次数
+    # 2. 多平台共享玩家在玩时，第二平台重连直接复用内存快照而不发额外请求
     r.store.bind(r.refs.discord, r.refs.discord_user, "steam-1")
     r.client.get_player_summaries.return_value = [
         _summary("steam-1", game="Elden Ring")
@@ -957,14 +921,10 @@ async def test_disconnect_prunes_stale_state_and_reconnect_does_not_advance_debo
     r.client.get_player_summaries.return_value = [_summary("steam-1", game=None)]
     await r.tasks.initialize_bot(r.discord)
     r.client.get_player_summaries.assert_not_awaited()
-    # 常规第 1 轮空状态被防抖吸收，不播报停玩
-    await r.tasks.run_cycle()
-    r.qq_send.assert_not_awaited()
-    r.discord_send.assert_not_awaited()
-    # 连续第 2 轮空状态才确认停玩
+    # QQ 立即播报停玩；刚恢复可达的 Discord 首轮仅建立基线不误报
     await r.tasks.run_cycle()
     r.qq_send.assert_awaited_once()
-    r.discord_send.assert_awaited_once()
+    r.discord_send.assert_not_awaited()
 
 
 async def test_none_mode_skips_renderer_and_owned_cycle_isolates_send_errors(

@@ -30,10 +30,21 @@ def _make_renderer():
     return SteamCardRenderer()
 
 
-async def test_render_friends_status_covers_all_sections() -> None:
+async def test_render_friends_status_covers_all_sections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from nonebot_plugin_steam_info_next.models import FriendStatusItem
 
     renderer = _make_renderer()
+    captured: list[dict[str, object]] = []
+    orig_render = renderer._render_sync
+
+    def spy_render(template_name: str, context: dict[str, object], **kwargs):
+        captured.append(dict(context))
+        return orig_render(template_name, context, **kwargs)
+
+    monkeypatch.setattr(renderer, "_render_sync", spy_render)
+
     avatar = _sample_icon_bytes()
     friends = [
         FriendStatusItem(
@@ -47,11 +58,13 @@ async def test_render_friends_status_covers_all_sections() -> None:
             game_name="Elden Ring",
         ),
         FriendStatusItem(
-            steam_id="2",
+            steam_id="1b",
             avatar=avatar,
-            name="Bob",
-            status="在线",
-            personastate=2,
+            name="NoIcon",
+            status="Hades",
+            personastate=1,
+            game_icon=None,
+            game_name="Hades",
         ),
         FriendStatusItem(
             steam_id="3",
@@ -59,6 +72,13 @@ async def test_render_friends_status_covers_all_sections() -> None:
             name="Carol",
             status="离开",
             personastate=3,
+        ),
+        FriendStatusItem(
+            steam_id="2",
+            avatar=avatar,
+            name="Bob",
+            status="忙碌",
+            personastate=2,
         ),
         FriendStatusItem(
             steam_id="4",
@@ -72,6 +92,15 @@ async def test_render_friends_status_covers_all_sections() -> None:
     png = await renderer.render_friends_status(avatar, "测试 QQ 群", friends)
     assert _png_size(png)[0] == 800
     assert len(png) > 1000
+
+    sections = captured[-1]["sections"]
+    assert isinstance(sections, list)
+    assert [s["title"] for s in sections] == ["游戏中", "在线好友", "离线"]
+    # 与旧版 draw.py 一致：「游戏中」不显示人数计数，「在线好友」中离开排在忙碌后
+    assert sections[0]["count_text"] is None
+    assert sections[1]["count_text"] == "(2)"
+    assert sections[2]["count_text"] == "(1)"
+    assert [r["display_name"] for r in sections[1]["rows"]] == ["Bob", "Carol"]
 
 
 async def test_render_play_changes_supports_three_states_frames_and_fallback() -> None:
@@ -143,43 +172,118 @@ async def test_render_play_changes_supports_three_states_frames_and_fallback() -
     assert len(stacked) > len(single_fallback)
 
 
-async def test_render_player_profile_and_missing_font_fallback(
+async def test_render_player_profile_legacy_widescreen_bg_dots_and_theme(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from nonebot_plugin_steam_info_next.infra import render as render_mod
-    from nonebot_plugin_steam_info_next.infra.render import SteamCardRenderer
+    from nonebot_plugin_steam_info_next.infra.render import (
+        ICONS_DIR,
+        SteamCardRenderer,
+        _derive_profile_theme_from_rgba,
+        _read_image_size,
+    )
     from nonebot_plugin_steam_info_next.models import (
         AchievementItem,
         PlayerProfile,
         RecentGame,
     )
 
+    # 校验静态默认背景图尺寸读取及非法数据兜底
+    bg_dots = (ICONS_DIR / "bg_dots.png").read_bytes()
+    assert _read_image_size(bg_dots) == (1920, 1200)
+    assert _read_image_size(_sample_icon_bytes()) is not None
+    assert _read_image_size(b"not-an-image") is None
+    assert (
+        _derive_profile_theme_from_rgba(b"", 4, 4) == render_mod._DEFAULT_PROFILE_THEME
+    )
+
     # 系统无可用中文字体时降级到内置默认字体，不崩溃
     monkeypatch.setattr(render_mod, "_discover_system_font_files", lambda: [])
     renderer = SteamCardRenderer()
+    captured: list[dict[str, object]] = []
+    orig_render = renderer._render_sync
+
+    def spy_render(template_name: str, context: dict[str, object], **kwargs):
+        captured.append(dict(context))
+        return orig_render(template_name, context, **kwargs)
+
+    monkeypatch.setattr(renderer, "_render_sync", spy_render)
+
     img = _sample_icon_bytes()
-    profile = PlayerProfile(
+    wide_profile = PlayerProfile(
         player_name="Misty",
         description="Just playing games.",
         avatar=img,
-        background=img,
-        recent_2_week_play_time="24.5 小时（过去 2 周）",
+        avatar_frame=img,
+        background=_sample_header_bytes(),
+        recent_2_week_play_time="37.2 小时（过去 2 周）",
         games=[
             RecentGame(
-                game_name="Elden Ring",
+                game_name="Dead Cells",
                 game_image=img,
-                play_time="120",
+                play_time="599",
+                last_played="最后运行日期：12 月 10 日",
+                achievements=[
+                    AchievementItem(name=f"A{i}", image=img) for i in range(6)
+                ],
+                completed_achievements=121,
+                total_achievements=121,
+            ),
+            RecentGame(
+                game_name="MONOMOON",
+                game_image=img,
+                play_time="7.1",
+                last_played="最后运行日期：12 月 9 日",
+                achievements=[
+                    AchievementItem(name=f"B{i}", image=img) for i in range(4)
+                ],
+                completed_achievements=4,
+                total_achievements=15,
+            ),
+            RecentGame(
+                game_name="No Achievement Game",
+                game_image=img,
+                play_time="2.0",
                 last_played="当前正在游戏",
-                achievements=[AchievementItem(name="Elden Lord", image=img)],
-                completed_achievements=30,
-                total_achievements=42,
-            )
+            ),
         ],
     )
 
-    png = await renderer.render_player_profile(profile, "123456")
-    assert _png_size(png)[0] == 1260
-    assert len(png) > 1000
+    png_wide = await renderer.render_player_profile(wide_profile, "849111706")
+    w_wide, h_wide = _png_size(png_wide)
+    assert w_wide == 2880
+    assert h_wide >= 1440
+    assert len(png_wide) > 1000
+
+    wide_ctx = captured[-1]
+    assert wide_ctx["background_src"] == "img://profile-bg"
+    assert wide_ctx["avatar_frame_src"] == "img://profile-avatar-frame"
+    assert isinstance(wide_ctx["theme"], dict)
+    assert "ach_bg" in wide_ctx["theme"]
+    rendered_games = wide_ctx["games"]
+    assert isinstance(rendered_games, list)
+    assert len(rendered_games[0]["achievement_srcs"]) == 5
+    assert rendered_games[0]["overflow_count"] == 116
+    assert rendered_games[0]["percent"] == 100
+    assert len(rendered_games[1]["achievement_srcs"]) == 4
+    assert rendered_games[1]["overflow_count"] == 0
+    assert rendered_games[2]["has_achievements"] is False
+
+    # 无个人主页背景时使用内置 bg_dots.png（1920x1200）保持宽屏主页布局
+    default_bg_profile = PlayerProfile(
+        player_name="Misty",
+        description="Just playing games.",
+        avatar=img,
+        avatar_frame=None,
+        background=None,
+        recent_2_week_play_time=None,
+        games=[],
+    )
+    png_default = await renderer.render_player_profile(default_bg_profile, "849111706")
+    assert _png_size(png_default) == (2880, 1800)
+    assert captured[-1]["background_src"] == "asset://bg_dots.png"
+    assert captured[-1]["avatar_frame_src"] is None
+    assert png_default != png_wide
 
 
 async def test_render_owned_games_supports_single_multi_discount_and_fallback() -> None:
@@ -483,6 +587,88 @@ async def test_render_store_game_hides_discount_on_free_and_uses_ceil_days(
     )
     await renderer.render_store_game(exact_day, now=now_ts)
     assert captured[-1]["discount_end"] == "特惠剩余 1 天"
+
+
+async def test_render_store_game_uses_latest_lowest_date_and_new_low_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from nonebot_plugin_steam_info_next.models import (
+        PriceHistoryPoint,
+        StoreGameCardData,
+        StoreGameDetail,
+        StorePriceHistory,
+    )
+
+    renderer = _make_renderer()
+    captured: list[dict[str, object]] = []
+    orig_render = renderer._render_sync
+
+    def spy_render(template_name: str, context: dict[str, object], **kwargs):
+        captured.append(dict(context))
+        return orig_render(template_name, context, **kwargs)
+
+    monkeypatch.setattr(renderer, "_render_sync", spy_render)
+
+    june_ts = int(datetime(2026, 6, 26, 12, 0, tzinfo=UTC).timestamp())
+    nov_ts = int(datetime(2026, 11, 20, 12, 0, tzinfo=UTC).timestamp())
+    dec_ts = int(datetime(2026, 12, 12, 12, 0, tzinfo=UTC).timestamp())
+
+    # 1. 当前平史低：保留 ITAD 接口返回的首次史低月份
+    matching_low = StoreGameCardData(
+        detail=StoreGameDetail(
+            app_id="1030300",
+            name="Hollow Knight: Silksong",
+            discount_percent=25,
+            initial_price="¥76.00",
+            final_price="¥57.00",
+            initial_price_cents=7600,
+            final_price_cents=5700,
+            price_history=StorePriceHistory(
+                lowest_price=57.0,
+                lowest_timestamp=june_ts,
+                regular_price=76.0,
+                points=(
+                    PriceHistoryPoint(june_ts, 57.0),
+                    PriceHistoryPoint(nov_ts, 76.0),
+                ),
+            ),
+        )
+    )
+    await renderer.render_store_game(matching_low, now=dec_ts)
+    metrics = captured[-1]["metrics"]
+    assert isinstance(metrics, list)
+    assert metrics[2]["value"] == "¥57.00"
+    assert metrics[2]["label"] == "国区史低 · 2026-06"
+
+    # 2. 当前新史低：当前价低于 ITAD 旧史低，指标卡与图例同步更新为新史低价与当前月份
+    new_low = StoreGameCardData(
+        detail=StoreGameDetail(
+            app_id="1030300",
+            name="Hollow Knight: Silksong",
+            discount_percent=40,
+            initial_price="¥76.00",
+            final_price="¥45.60",
+            initial_price_cents=7600,
+            final_price_cents=4560,
+            price_history=StorePriceHistory(
+                lowest_price=57.0,
+                lowest_timestamp=june_ts,
+                regular_price=76.0,
+                points=(
+                    PriceHistoryPoint(june_ts, 57.0),
+                    PriceHistoryPoint(nov_ts, 76.0),
+                ),
+            ),
+        )
+    )
+    await renderer.render_store_game(new_low, now=dec_ts)
+    metrics_new = captured[-1]["metrics"]
+    assert isinstance(metrics_new, list)
+    assert metrics_new[2]["value"] == "¥45.60"
+    assert metrics_new[2]["label"] == "国区史低 · 2026-12"
+    assert "史低 ¥45.6" in str(captured[-1]["chart_legend"])
 
 
 async def test_system_font_discovery_and_cjk_glyphs(tmp_path: Path) -> None:

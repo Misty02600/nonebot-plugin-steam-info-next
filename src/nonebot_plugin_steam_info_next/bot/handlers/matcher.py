@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from arclet.alconna import Alconna, AllParam, Args, CommandMeta, Subcommand
-from nonebot import on_message
+from nonebot import on_message, on_notice
 from nonebot.adapters import Bot, Event
 from nonebot.rule import Rule
 from nonebot.typing import T_State
-from nonebot_plugin_alconna import Arparma, At, CommandResult, on_alconna
+from nonebot_plugin_alconna import Arparma, At, AtAll, CommandResult, on_alconna
 from nonebot_plugin_alconna.consts import ALCONNA_RESULT
 
 from ...utils import extract_store_app_id
@@ -43,13 +43,10 @@ steam_cmd = on_alconna(
         Subcommand("help", help_text="查看帮助说明"),
         Subcommand(
             "bind",
-            Args["steam_id#SteamID 或好友代码", str],
+            Args["steam_id?#SteamID 或好友代码", str][
+                "target?#@用户（仅管理员代绑）", At | AtAll
+            ],
             help_text="绑定当前群或频道的 Steam 账号",
-        ),
-        Subcommand(
-            "add",
-            Args["steam_id#SteamID 或好友代码", str],
-            help_text="添加 Steam 账号（仅管理员）",
         ),
         Subcommand(
             "unbind",
@@ -70,19 +67,19 @@ steam_cmd = on_alconna(
         ),
         Subcommand(
             "game",
-            Args["query#游戏名或商店链接", AllParam],
+            Args["query?#游戏名或商店链接", AllParam],
             help_text="查看 Steam 游戏信息与价格",
         ),
         Subcommand(
             "ignore",
             Subcommand(
                 "add",
-                Args["game#游戏名或 AppID", AllParam],
+                Args["game?#游戏名或 AppID", AllParam],
                 help_text="添加忽略播报的游戏（仅管理员）",
             ),
             Subcommand(
                 "del",
-                Args["game#游戏名或 AppID", AllParam],
+                Args["game?#游戏名或 AppID", AllParam],
                 help_text="移除忽略播报的游戏（仅管理员）",
             ),
             help_text="查看或管理忽略播报的游戏列表（仅管理员）",
@@ -114,7 +111,6 @@ steam_cmd = on_alconna(
 
 steam_help_cmd = steam_cmd.dispatch("help", or_not=True, block=True)
 steam_bind_cmd = steam_cmd.dispatch("bind", block=True)
-steam_add_cmd = steam_cmd.dispatch("add", block=True)
 steam_unbind_cmd = steam_cmd.dispatch("unbind", block=True)
 steam_list_cmd = steam_cmd.dispatch("list", block=True)
 steam_check_cmd = steam_cmd.dispatch("check", block=True)
@@ -146,6 +142,35 @@ def _has_store_link(event: Event) -> bool:
 # 优先级低于 steam_cmd(priority=10) 且 steam_game_cmd 启用 block=True，避免主动命令触发双重回复。
 steam_store_link_cmd = on_message(
     rule=Rule(_has_store_link),
+    priority=20,
+    block=False,
+)
+
+# 跨平台常见群/频道/服务器成员离开通知类名（无强适配器依赖）
+_MEMBER_LEAVE_EVENT_NAMES = frozenset(
+    {
+        "GroupDecreaseNoticeEvent",
+        "GroupMemberDecreaseEvent",
+        "ChannelMemberDecreaseEvent",
+        "GuildMemberDecreaseEvent",
+        "GuildMemberRemoveEvent",
+        "LeftChatMemberEvent",
+        "GroupLeaveNoticeEvent",
+        "MemberLeaveEventQuit",
+        "MemberLeaveEventKick",
+    }
+)
+
+
+def _is_member_leave_event(event: Event) -> bool:
+    """前置识别成员退群/退服通知并过滤 Bot 自身被踢，避免无关通知触发 uninfo 查询。"""
+    if getattr(event, "sub_type", None) == "kick_me":
+        return False
+    return any(cls.__name__ in _MEMBER_LEAVE_EVENT_NAMES for cls in type(event).__mro__)
+
+
+steam_member_leave_notice = on_notice(
+    rule=Rule(_is_member_leave_event),
     priority=20,
     block=False,
 )

@@ -17,8 +17,7 @@ __plugin_meta__ = PluginMetadata(
     name="Steam Info Next",
     description="跨平台播报绑定的 Steam 好友状态与资料卡片",
     usage=(
-        "steam [help] | steam bind <SteamID|好友代码> | "
-        "steam add <SteamID|好友代码> | "
+        "steam [help] | steam bind <SteamID|好友代码> [@用户] | "
         "steam unbind [<@用户|SteamID|好友代码>] | "
         "steam list | steam check | "
         "steam info [<@用户|SteamID|好友代码>] | "

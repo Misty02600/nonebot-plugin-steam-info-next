@@ -8,7 +8,12 @@ import pytest
 from nonebot.adapters.onebot.v11 import Adapter, Bot, Message, MessageSegment
 from nonebug import App
 
-from .fake import fake_group_message_event_v11, fake_private_message_event_v11
+from .fake import (
+    fake_group_decrease_event_v11,
+    fake_group_increase_event_v11,
+    fake_group_message_event_v11,
+    fake_private_message_event_v11,
+)
 
 
 def _summary(steam_id: str, name: str):
@@ -30,7 +35,6 @@ def _all_matchers():
         m.steam_cmd,
         m.steam_help_cmd,
         m.steam_bind_cmd,
-        m.steam_add_cmd,
         m.steam_unbind_cmd,
         m.steam_list_cmd,
         m.steam_check_cmd,
@@ -58,6 +62,7 @@ def _isolate_handler_test(monkeypatch: pytest.MonkeyPatch) -> None:
     from nonebot_plugin_steam_info_next.bot import runtime
 
     monkeypatch.setitem(runtime.get_availability().snapshots, "OneBot V11", {})
+    monkeypatch.setitem(runtime.get_availability().snapshots, "Discord", {})
     fetcher.session_cache.clear()
 
 
@@ -78,6 +83,7 @@ async def test_legacy_commands_and_chinese_aliases_do_not_trigger(app: App) -> N
     from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
 
     legacy_inputs = [
+        "steam add 12345",
         "steambind 12345",
         "steamadd 12345",
         "steamunbind",
@@ -134,12 +140,12 @@ async def test_steam_bare_and_help_commands(app: App) -> None:
         ctx.should_finished(m.steam_help_cmd)
 
 
-async def test_bind_add_and_unbind_commands(
+async def test_bind_and_unbind_commands(
     app: App, monkeypatch: pytest.MonkeyPatch, scene_store, tmp_path
 ) -> None:
     import asyncio
 
-    from nonebot_plugin_uniref import SceneKind
+    from nonebot_plugin_uniref import SceneKind, SceneRef, UserRef
 
     from nonebot_plugin_steam_info_next.bot import runtime
     from nonebot_plugin_steam_info_next.bot.handlers import bind as bind_mod
@@ -151,11 +157,15 @@ async def test_bind_add_and_unbind_commands(
     async def fake_lookup(steam_id: str):
         if steam_id == "76561197960278073":
             return _summary(steam_id, "Alice")
+        if steam_id == "76561197960300295":
+            return _summary(steam_id, "Charlie")
         return None
 
     async def fake_get_owned(steam_id: str):
         if steam_id == "76561197960278073":
             return [OwnedGame("367520", "Hollow Knight")]
+        if steam_id == "76561197960300295":
+            return [OwnedGame("730", "CS2")]
         raise SteamAPIUnavailable("down")
 
     owned_store = OwnedGamesStore(tmp_path / "owned_games.json")
@@ -171,16 +181,26 @@ async def test_bind_add_and_unbind_commands(
         {SceneKind.GROUP: {"9999"}},
     )
 
+    assert not hasattr(m, "steam_add_cmd")
+
     async with app.test_matcher([m.steam_cmd, m.steam_bind_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="1")
 
-        # 缺少必填参数不触发
+        # 缺少参数时直接回复用法提示
         missing_arg = fake_group_message_event_v11(
             message=Message("steam bind"), group_id=1001, user_id=42
         )
         ctx.receive_event(bot, missing_arg)
-        ctx.should_not_pass_rule(m.steam_cmd)
+        _expect_group_session(ctx, 1001, 42)
+        ctx.should_call_send(
+            missing_arg,
+            Message(
+                "请输入正确的 SteamID 或好友代码，格式：steam bind <SteamID|好友代码> [@用户]"
+            ),
+            result=None,
+        )
+        ctx.should_finished(m.steam_bind_cmd)
 
         private_event = fake_private_message_event_v11(
             message=Message("steam bind 12345")
@@ -195,11 +215,10 @@ async def test_bind_add_and_unbind_commands(
             message=Message("steam bind not_a_number"), group_id=1001, user_id=42
         )
         ctx.receive_event(bot, invalid_event)
-        _expect_group_session(ctx, 1001, 42)
         ctx.should_call_send(
             invalid_event,
             Message(
-                "请输入正确的 SteamID 或好友代码，格式：steam bind <SteamID|好友代码>"
+                "请输入正确的 SteamID 或好友代码，格式：steam bind <SteamID|好友代码> [@用户]"
             ),
             result=None,
         )
@@ -212,6 +231,53 @@ async def test_bind_add_and_unbind_commands(
         ctx.should_call_send(
             group_event,
             Message("已绑定你的 SteamID 为 Alice（76561197960278073）"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_bind_cmd)
+
+        # 普通成员 @ 自己按自绑/更新处理，无需管理员权限
+        bind_self_at = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam bind 12345 "), MessageSegment.at(42)]
+            ),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, bind_self_at)
+        ctx.should_call_send(
+            bind_self_at,
+            Message("已更新你的 SteamID 为 Alice（76561197960278073）"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_bind_cmd)
+
+        # 普通成员代绑他人（含错误 ID）优先拦截权限
+        member_bind_other = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam bind 23456 "), MessageSegment.at(43)]
+            ),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, member_bind_other)
+        ctx.should_call_send(
+            member_bind_other,
+            Message("仅管理员可以为其他成员绑定账号"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_bind_cmd)
+
+        member_bind_bad_other = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam bind bad_id "), MessageSegment.at(43)]
+            ),
+            group_id=1001,
+            user_id=42,
+        )
+        ctx.receive_event(bot, member_bind_bad_other)
+        ctx.should_call_send(
+            member_bind_bad_other,
+            Message("仅管理员可以为其他成员绑定账号"),
             result=None,
         )
         ctx.should_finished(m.steam_bind_cmd)
@@ -241,6 +307,53 @@ async def test_bind_add_and_unbind_commands(
         )
         ctx.should_finished(m.steam_bind_cmd)
 
+        # 管理员 @ 全体 / @ 机器人 / 抢占他人已有号均被拦截
+        admin_bind_all = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam bind 23456 "), MessageSegment.at("all")]
+            ),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_bind_all)
+        _expect_group_session(ctx, 1001, 99)
+        ctx.should_call_send(admin_bind_all, Message("请 @ 具体群成员"), result=None)
+        ctx.should_finished(m.steam_bind_cmd)
+
+        admin_bind_bot = fake_group_message_event_v11(
+            message=Message(
+                [
+                    MessageSegment.text("steam bind 23456 "),
+                    MessageSegment.at(int(bot.self_id)),
+                ]
+            ),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_bind_bot)
+        ctx.should_call_send(
+            admin_bind_bot, Message("不能为机器人绑定 Steam 账号"), result=None
+        )
+        ctx.should_finished(m.steam_bind_cmd)
+
+        admin_bind_occupied = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam bind 12345 "), MessageSegment.at(43)]
+            ),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_bind_occupied)
+        ctx.should_call_send(
+            admin_bind_occupied,
+            Message("该 Steam 账号已被其他成员绑定"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_bind_cmd)
+
     known_groups = runtime.get_availability().snapshots["OneBot V11"][SceneKind.GROUP]
     assert known_groups is not None
     assert "1001" in known_groups
@@ -249,46 +362,70 @@ async def test_bind_add_and_unbind_commands(
         await asyncio.gather(*list(runtime.background_tasks))
     assert owned_store.get_known_ids("76561197960278073") == {"367520"}
 
-    # 管理员追加监听号（含 API 不可用降级保存）
+    # 管理员 @ 代绑他人（含 API 不可用降级保存）以及代换绑清理孤立旧基线
+    owned_store.merge_baseline("76561197960289184", ["999999"])
     fake_client.lookup_player.side_effect = SteamAPIUnavailable("down")
-    async with app.test_matcher([m.steam_cmd, m.steam_add_cmd]) as ctx:
+    async with app.test_matcher([m.steam_cmd, m.steam_bind_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="1")
 
-        member_add = fake_group_message_event_v11(
-            message=Message("steam add 23456"),
-            group_id=1001,
-            user_id=42,
-            sender={"user_id": 42, "nickname": "member", "role": "member"},
-        )
-        ctx.receive_event(bot, member_add)
-        ctx.should_call_send(member_add, Message("仅管理员可以使用该命令"), result=None)
-        ctx.should_finished(m.steam_add_cmd)
-
-        admin_add = fake_group_message_event_v11(
-            message=Message("steam add 23456"),
+        admin_bind_other = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam bind 23456 "), MessageSegment.at(43)]
+            ),
             group_id=1001,
             user_id=99,
             sender={"user_id": 99, "nickname": "admin", "role": "admin"},
         )
-        ctx.receive_event(bot, admin_add)
-        _expect_group_session(ctx, 1001, 99)
+        ctx.receive_event(bot, admin_bind_other)
         ctx.should_call_send(
-            admin_add,
+            admin_bind_other,
             Message(
-                "已添加 Steam 账号：76561197960289184（暂无法连接 Steam API 校验，已先保存）"
+                "已为该用户绑定 SteamID：76561197960289184（暂无法连接 Steam API 校验，已先保存）"
             ),
             result=None,
         )
-        ctx.should_finished(m.steam_add_cmd)
+        ctx.should_finished(m.steam_bind_cmd)
 
-    # 非管理员带参解绑被拦截；管理员可按好友代码清理监听号、按 @ 解绑成员；成员可无参自解绑
+    # 管理员为同一成员换绑新号（34567 -> 76561197960300295），同时清理旧号孤立基线
+    fake_client.lookup_player.side_effect = fake_lookup
+    async with app.test_matcher([m.steam_cmd, m.steam_bind_cmd]) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="1")
+
+        admin_rebind_other = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam bind 34567 "), MessageSegment.at(43)]
+            ),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, admin_rebind_other)
+        ctx.should_call_send(
+            admin_rebind_other,
+            Message("已为该用户更新 SteamID：Charlie（76561197960300295）"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_bind_cmd)
+
+    if runtime.background_tasks:
+        await asyncio.gather(*list(runtime.background_tasks))
+    assert not owned_store.has_baseline("76561197960289184")
+    assert owned_store.get_known_ids("76561197960300295") == {"730"}
+    user43_bind = scene_store.get_bind(
+        SceneRef("QQClient", SceneKind.GROUP, "1001"), UserRef("QQClient", "43")
+    )
+    assert user43_bind is not None
+    assert user43_bind.steam_id == "76561197960300295"
+
+    # 非管理员带参解绑被拦截；管理员可按好友代码或 @ 解绑成员；成员可无参自解绑
     async with app.test_matcher([m.steam_cmd, m.steam_unbind_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="1")
 
         member_unbind_other = fake_group_message_event_v11(
-            message=Message("steam unbind 23456"),
+            message=Message("steam unbind 34567"),
             group_id=1001,
             user_id=42,
             sender={"user_id": 42, "nickname": "member", "role": "member"},
@@ -302,7 +439,7 @@ async def test_bind_add_and_unbind_commands(
         ctx.should_finished(m.steam_unbind_cmd)
 
         admin_unbind_id = fake_group_message_event_v11(
-            message=Message("steam unbind 23456"),
+            message=Message("steam unbind 34567"),
             group_id=1001,
             user_id=99,
             sender={"user_id": 99, "nickname": "admin", "role": "admin"},
@@ -310,7 +447,7 @@ async def test_bind_add_and_unbind_commands(
         ctx.receive_event(bot, admin_unbind_id)
         ctx.should_call_send(
             admin_unbind_id,
-            Message("已解绑 SteamID：76561197960289184"),
+            Message("已解绑 SteamID：76561197960300295"),
             result=None,
         )
         ctx.should_finished(m.steam_unbind_cmd)
@@ -481,9 +618,9 @@ async def test_list_check_and_info_commands(
         ctx.should_call_send(event, Message("当前还没有绑定 Steam 账号"), result=None)
         ctx.should_finished(m.steam_list_cmd)
 
-    # 测试 steam list（部分返回时按条降级，且标出监听号）与 steam info @用户
+    # 测试 steam list（部分返回时按条降级，不再包含 [监听] 标签）与 steam info @用户
     scene_store.bind(identities.qq, identities.user2, "76561197960278073")
-    scene_store.add_watch(identities.qq, "76561197960289184")
+    scene_store.bind(identities.qq, identities.user, "76561197960289184")
     fake_client = AsyncMock()
     fake_client.get_player_summaries = AsyncMock(
         return_value=[_summary("76561197960278073", "Bob")]
@@ -507,10 +644,13 @@ async def test_list_check_and_info_commands(
         ctx.receive_event(bot, event)
         expected = (
             "- Bob | 好友代码 12345 | ID 76561197960278073\n"
-            "- 未知玩家 [监听] | 好友代码 23456 | ID 76561197960289184"
+            "- 未知玩家 | 好友代码 23456 | ID 76561197960289184"
         )
         ctx.should_call_send(event, Message(expected), result=None)
         ctx.should_finished(m.steam_list_cmd)
+
+    # 先解绑 user42 以便验证 steam info 无参未绑定提示
+    scene_store.unbind(identities.qq, identities.user)
 
     async with app.test_matcher([m.steam_cmd, m.steam_info_cmd]) as ctx:
         adapter = nonebot.get_adapter(Adapter)
@@ -653,8 +793,8 @@ async def test_ignore_games_command_view_add_del_and_permissions(
         ctx.should_call_send(member_del, Message("仅管理员可以使用该命令"), result=None)
         ctx.should_finished(m.steam_ignore_del_cmd)
 
-        # 未知子命令、多子命令拼接、缺少必填参数均不触发
-        for invalid in ("steam ignore list", "steam ignore foo", "steam ignore add"):
+        # 未知子命令与多子命令拼接不触发
+        for invalid in ("steam ignore list", "steam ignore foo"):
             bad_event = fake_group_message_event_v11(
                 message=Message(invalid),
                 group_id=1001,
@@ -663,6 +803,40 @@ async def test_ignore_games_command_view_add_del_and_permissions(
             )
             ctx.receive_event(bot, bad_event)
             ctx.should_not_pass_rule(m.steam_cmd)
+
+        # ignore add / del 缺参直接回复用法提示
+        for cmd_text, target_matcher in (
+            ("steam ignore add", m.steam_ignore_add_cmd),
+            ("steam ignore del", m.steam_ignore_del_cmd),
+        ):
+            missing_event = fake_group_message_event_v11(
+                message=Message(cmd_text),
+                group_id=1001,
+                user_id=99,
+                sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+            )
+            ctx.receive_event(bot, missing_event)
+            ctx.should_call_send(
+                missing_event,
+                Message("用法：steam ignore [(add|del) <游戏名|AppID>]"),
+                result=None,
+            )
+            ctx.should_finished(target_matcher)
+
+        # steam game 缺参直接回复用法提示
+        missing_game = fake_group_message_event_v11(
+            message=Message("steam game"),
+            group_id=1001,
+            user_id=42,
+            sender={"user_id": 42, "nickname": "member", "role": "member"},
+        )
+        ctx.receive_event(bot, missing_game)
+        ctx.should_call_send(
+            missing_game,
+            Message("请输入游戏名或商店链接，格式：steam game <游戏名|商店链接>"),
+            result=None,
+        )
+        ctx.should_finished(m.steam_game_cmd)
 
         # 管理员添加带空格的游戏名，且仅回复一次（不触发 steam_ignore_cmd）
         admin_add_spaced = fake_group_message_event_v11(
@@ -1266,10 +1440,22 @@ async def test_unbind_prunes_orphan_baseline_library_on_refreshes_and_bad_mentio
 
     monkeypatch.setattr(ref_ctx_cls, "build_user_ref", bad_user_ref)
     async with app.test_matcher(
-        [m.steam_cmd, m.steam_info_cmd, m.steam_unbind_cmd]
+        [m.steam_cmd, m.steam_bind_cmd, m.steam_info_cmd, m.steam_unbind_cmd]
     ) as ctx:
         adapter = nonebot.get_adapter(Adapter)
         bot = ctx.create_bot(base=Bot, adapter=adapter)
+
+        bad_bind = fake_group_message_event_v11(
+            message=Message(
+                [MessageSegment.text("steam bind 23456 "), MessageSegment.at(43)]
+            ),
+            group_id=1001,
+            user_id=99,
+            sender={"user_id": 99, "nickname": "admin", "role": "admin"},
+        )
+        ctx.receive_event(bot, bad_bind)
+        ctx.should_call_send(bad_bind, Message("请 @ 具体群成员"), result=None)
+        ctx.should_finished(m.steam_bind_cmd)
 
         bad_info = fake_group_message_event_v11(
             message=Message(
@@ -1301,3 +1487,197 @@ async def test_unbind_prunes_orphan_baseline_library_on_refreshes_and_bad_mentio
             result=None,
         )
         ctx.should_finished(m.steam_unbind_cmd)
+
+
+async def test_member_leave_notice_auto_unbinds_group_and_guild(
+    app: App,
+    monkeypatch: pytest.MonkeyPatch,
+    scene_store,
+    identities,
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from nonebot.adapters.discord import Adapter as DiscordAdapter
+    from nonebot.adapters.discord import Bot as DiscordBot
+    from nonebot.adapters.discord.api.model import User as DiscordUser
+    from nonebot.adapters.discord.config import BotInfo as DiscordBotInfo
+    from nonebot.adapters.discord.event import GuildMemberRemoveEvent
+    from nonebot_plugin_uninfo.adapters.discord.main import fetcher as discord_fetcher
+    from nonebot_plugin_uniref import SceneKind, SceneRef, UserRef
+
+    from nonebot_plugin_steam_info_next.bot.handlers import bind as bind_mod
+    from nonebot_plugin_steam_info_next.bot.handlers import matcher as m
+    from nonebot_plugin_steam_info_next.infra.storage import OwnedGamesStore
+
+    discord_fetcher.session_cache.clear()
+    owned_store = OwnedGamesStore(tmp_path / "owned_games.json")
+    monkeypatch.setattr(bind_mod, "get_store", lambda: scene_store)
+    monkeypatch.setattr(bind_mod, "get_owned_games_store", lambda: owned_store)
+
+    # 1. OneBot V11 退群 / 被踢：确认解绑的是 event.user_id 而非 operator_id，且静默不发消息
+    operator_user = UserRef("QQClient", "99")
+    scene_store.bind(identities.qq, identities.user, "76561198000000001")
+    scene_store.bind(identities.qq, operator_user, "76561198000000009")
+    scene_store.bind(identities.qq, identities.user2, "76561198000000002")
+    scene_store.bind(identities.qq2, identities.user2, "76561198000000002")
+    owned_store.merge_baseline("76561198000000001", ["730"])
+    owned_store.merge_baseline("76561198000000009", ["400"])
+    owned_store.merge_baseline("76561198000000002", ["367520"])
+
+    def _expect_decrease_apis(
+        ctx, group_id: int, user_id: int, operator_id: int
+    ) -> None:
+        ctx.should_call_api(
+            "get_group_info",
+            {"group_id": group_id},
+            result={"group_id": group_id, "group_name": "测试群"},
+        )
+        ctx.should_call_api(
+            "get_group_member_info",
+            {"group_id": group_id, "user_id": user_id, "no_cache": True},
+            result={
+                "group_id": group_id,
+                "user_id": user_id,
+                "card": "",
+                "sex": "unknown",
+            },
+        )
+        ctx.should_call_api(
+            "get_group_member_info",
+            {"group_id": group_id, "user_id": operator_id, "no_cache": True},
+            result={
+                "group_id": group_id,
+                "user_id": operator_id,
+                "card": "",
+                "sex": "unknown",
+            },
+        )
+
+    async with app.test_matcher(m.steam_member_leave_notice) as ctx:
+        adapter = nonebot.get_adapter(Adapter)
+        bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="1")
+
+        # 管理员 99 踢出成员 42 -> 解绑 42 并清理孤立基线，不误伤管理员 99
+        kick_event = fake_group_decrease_event_v11(
+            group_id=1001, user_id=42, operator_id=99, sub_type="kick", self_id=1
+        )
+        ctx.receive_event(bot, kick_event)
+        _expect_decrease_apis(ctx, 1001, 42, 99)
+        ctx.should_pass_rule(m.steam_member_leave_notice)
+
+        # 成员 43 主动退群 1001 -> 仅清 1001 绑定，因 1002 仍持有同号故保留其基线
+        leave_event = fake_group_decrease_event_v11(
+            group_id=1001, user_id=43, operator_id=43, sub_type="leave", self_id=1
+        )
+        ctx.receive_event(bot, leave_event)
+        _expect_decrease_apis(ctx, 1001, 43, 43)
+        ctx.should_pass_rule(m.steam_member_leave_notice)
+
+        # Bot 自身被踢（kick_me）前置规则直接过滤，不查 API
+        kick_me = fake_group_decrease_event_v11(
+            group_id=1001, user_id=1, operator_id=99, sub_type="kick_me", self_id=1
+        )
+        ctx.receive_event(bot, kick_me)
+        ctx.should_not_pass_rule(m.steam_member_leave_notice)
+
+        # 非离开通知（如入群通知）直接过滤，不触发 uninfo
+        join_event = fake_group_increase_event_v11(group_id=1001, user_id=42)
+        ctx.receive_event(bot, join_event)
+        ctx.should_not_pass_rule(m.steam_member_leave_notice)
+
+    assert scene_store.get_bind(identities.qq, identities.user) is None
+    assert not owned_store.has_baseline("76561198000000001")
+    assert scene_store.get_bind(identities.qq, operator_user) is not None
+    assert owned_store.has_baseline("76561198000000009")
+    assert scene_store.get_bind(identities.qq, identities.user2) is None
+    assert scene_store.get_bind(identities.qq2, identities.user2) is not None
+    assert owned_store.has_baseline("76561198000000002")
+
+    # 2. Discord 服务器退服（GuildMemberRemoveEvent）-> 按 parent_scene_ref 联动清理该服下所有子频道
+    guild1 = SceneRef("Discord", SceneKind.GUILD, "9001")
+    guild2 = SceneRef("Discord", SceneKind.GUILD, "9002")
+    ch_other_guild = SceneRef("Discord", SceneKind.CHANNEL_TEXT, "3001")
+    dc_other_user = UserRef("Discord", "43")
+    dc_bot_user = UserRef("Discord", "100")
+
+    scene_store.bind(
+        identities.discord,
+        identities.discord_user,
+        "76561198000000011",
+        parent_scene=guild1,
+    )
+    scene_store.bind(
+        identities.discord2,
+        identities.discord_user,
+        "76561198000000012",
+        parent_scene=guild1,
+    )
+    scene_store.bind(
+        identities.discord,
+        dc_other_user,
+        "76561198000000013",
+        parent_scene=guild1,
+    )
+    scene_store.bind(
+        identities.discord,
+        dc_bot_user,
+        "76561198000000015",
+        parent_scene=guild1,
+    )
+    scene_store.bind(
+        ch_other_guild,
+        identities.discord_user,
+        "76561198000000014",
+        parent_scene=guild2,
+    )
+    owned_store.merge_baseline("76561198000000011", ["730"])
+    owned_store.merge_baseline("76561198000000012", ["400"])
+    owned_store.merge_baseline("76561198000000013", ["504230"])
+    owned_store.merge_baseline("76561198000000014", ["413150"])
+    owned_store.merge_baseline("76561198000000015", ["570"])
+
+    async with app.test_matcher(m.steam_member_leave_notice) as ctx:
+        dc_adapter = nonebot.get_adapter(DiscordAdapter)
+        dc_bot = ctx.create_bot(
+            base=DiscordBot,
+            adapter=dc_adapter,
+            self_id="100",
+            bot_info=DiscordBotInfo(token="test-token"),
+        )
+
+        dc_leave = GuildMemberRemoveEvent(
+            guild_id=9001,
+            user=DiscordUser(id=42, username="alice", discriminator="0", avatar=None),
+        )
+        ctx.receive_event(dc_bot, dc_leave)
+        ctx.should_call_api(
+            "get_guild",
+            {"guild_id": 9001},
+            result=SimpleNamespace(name="TestGuild", icon=None),
+        )
+        ctx.should_pass_rule(m.steam_member_leave_notice)
+
+        # Bot 自身 user.id == bot.self_id 的退服通知被忽略
+        dc_self_leave = GuildMemberRemoveEvent(
+            guild_id=9001,
+            user=DiscordUser(id=100, username="bot", discriminator="0", avatar=None),
+        )
+        ctx.receive_event(dc_bot, dc_self_leave)
+        ctx.should_call_api(
+            "get_guild",
+            {"guild_id": 9001},
+            result=SimpleNamespace(name="TestGuild", icon=None),
+        )
+        ctx.should_pass_rule(m.steam_member_leave_notice)
+
+    assert scene_store.get_bind(identities.discord, identities.discord_user) is None
+    assert scene_store.get_bind(identities.discord2, identities.discord_user) is None
+    assert not owned_store.has_baseline("76561198000000011")
+    assert not owned_store.has_baseline("76561198000000012")
+    assert scene_store.get_bind(identities.discord, dc_other_user) is not None
+    assert owned_store.has_baseline("76561198000000013")
+    assert scene_store.get_bind(ch_other_guild, identities.discord_user) is not None
+    assert owned_store.has_baseline("76561198000000014")
+    assert scene_store.get_bind(identities.discord, dc_bot_user) is not None
+    assert owned_store.has_baseline("76561198000000015")

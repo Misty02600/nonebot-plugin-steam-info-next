@@ -37,24 +37,14 @@ MAX_STORE_OWNERS_DISPLAY = 12
 class SteamInfoState:
     """玩家游玩状态快照（纯内存，按 Steam ID 索引）。"""
 
-    def __init__(self, *, stop_confirm_count: int = 2) -> None:
-        if stop_confirm_count < 1:
-            raise ValueError("stop_confirm_count 必须大于等于 1")
-        self._stop_confirm_count = stop_confirm_count
+    def __init__(self) -> None:
         self._players: dict[str, TrackedPlayer] = {}
-        # steam_id -> (连续未上报游戏的次数, 首次缺失时的时间戳)
-        self._pending_stops: dict[str, tuple[int, int]] = {}
 
     def prune(self, active_ids: Collection[str]) -> None:
-        """移除不再属于活跃跟踪范围的玩家快照与停玩防抖计数。"""
+        """移除不再属于活跃跟踪范围的玩家快照。"""
         active = set(active_ids)
         self._players = {
             sid: tracked for sid, tracked in self._players.items() if sid in active
-        }
-        self._pending_stops = {
-            sid: pending
-            for sid, pending in self._pending_stops.items()
-            if sid in active
         }
 
     def update(
@@ -64,7 +54,7 @@ class SteamInfoState:
         active_ids: set[str] | None = None,
         now: int | None = None,
     ) -> None:
-        """写入最新玩家状态，维护游戏开始时间与停玩连续确认防抖。
+        """写入最新玩家状态并维护游戏开始时间戳。
 
         当传入 ``active_ids`` 时，不在本次返回结果中但仍在跟踪名单里的玩家会保留原快照，
         避免分批接口部分失败时误判离线或丢失开始时间。
@@ -74,14 +64,11 @@ class SteamInfoState:
 
         timestamp = int(time.time()) if now is None else now
         next_players: dict[str, TrackedPlayer] = {}
-        next_pending_stops: dict[str, tuple[int, int]] = {}
 
         if active_ids is not None:
             for steam_id, tracked in self._players.items():
                 if steam_id in active_ids:
                     next_players[steam_id] = tracked
-                    if steam_id in self._pending_stops:
-                        next_pending_stops[steam_id] = self._pending_stops[steam_id]
 
         for summary in players:
             steam_id = summary.steam_id
@@ -89,27 +76,12 @@ class SteamInfoState:
             new_game = summary.game_name
 
             if new_game is None:
-                game_end_time: int | None = None
-                # 仅对原本在玩的玩家累计停玩缺失次数，未达阈值前沿用旧快照以防抖。
-                if old is not None and old.summary.game_name is not None:
-                    prev_misses, first_miss_ts = self._pending_stops.get(
-                        steam_id, (0, timestamp)
-                    )
-                    misses = prev_misses + 1
-                    if misses < self._stop_confirm_count:
-                        next_players[steam_id] = old
-                        next_pending_stops[steam_id] = (misses, first_miss_ts)
-                        continue
-                    game_end_time = first_miss_ts
-                next_pending_stops.pop(steam_id, None)
                 next_players[steam_id] = TrackedPlayer(
                     summary=summary,
                     game_start_time=None,
-                    game_end_time=game_end_time,
                 )
                 continue
 
-            next_pending_stops.pop(steam_id, None)
             if old is None or old.summary.game_name != new_game:
                 start_time = timestamp
             else:
@@ -121,7 +93,6 @@ class SteamInfoState:
             )
 
         self._players = next_players
-        self._pending_stops = next_pending_stops
 
     def get_players(self, steam_ids: Sequence[str]) -> list[TrackedPlayer]:
         """按指定 Steam ID 列表返回当前已缓存的玩家快照。"""
@@ -180,7 +151,6 @@ def filter_ignored_games(
                 TrackedPlayer(
                     summary=replace(player.summary, game_name=None, game_id=None),
                     game_start_time=None,
-                    game_end_time=player.game_end_time,
                 )
             )
         else:
@@ -212,12 +182,9 @@ def format_play_changes(
                 f"{old_player.game_name or ''} 后，开始玩 {player.game_name or ''} 了"
             )
         else:
-            end_ts = (
-                change.current.game_end_time
-                if change.current.game_end_time is not None
-                else current_ts
+            duration = format_duration(
+                current_ts - (change.previous.game_start_time or 0)
             )
-            duration = format_duration(end_ts - (change.previous.game_start_time or 0))
             lines.append(
                 f"{player.persona_name} 玩了 {duration} {old_player.game_name or ''} 后不玩了"
             )
@@ -319,12 +286,7 @@ async def build_play_change_items(
             game_name = change.previous.summary.game_name or ""
             game_id = change.previous.summary.game_id
             if change.previous.game_start_time is not None:
-                end_ts = (
-                    change.current.game_end_time
-                    if change.current.game_end_time is not None
-                    else current_ts
-                )
-                duration = format_duration(end_ts - change.previous.game_start_time)
+                duration = format_duration(current_ts - change.previous.game_start_time)
                 status_label = f"已停止游玩 · {duration}"
             else:
                 status_label = "已停止游玩"
@@ -597,13 +559,21 @@ async def build_playtime_wall(
         return None
 
     tile_app_ids = [game.app_id for game, _, _, _ in layout]
+
+    async def _fetch_covers() -> list[bytes | None]:
+        # 批量预热 IStoreBrowseService 素材清单，避免拼图墙逐游戏重复查询官方带哈希海报 URL。
+        await client.prefetch_store_assets(tile_app_ids, cache_prefix="game_portrait")
+        return list(
+            await asyncio.gather(
+                *(client.fetch_game_portrait(app_id) for app_id in tile_app_ids)
+            )
+        )
+
     avatar, avatar_frame, perfect_ids, covers = await asyncio.gather(
         client.fetch_avatar(player),
         client.fetch_avatar_frame(player.steam_id),
         client.get_perfect_game_ids(player.steam_id, tile_app_ids),
-        asyncio.gather(
-            *(client.fetch_game_portrait(app_id) for app_id in tile_app_ids)
-        ),
+        _fetch_covers(),
     )
 
     tiles = [

@@ -9,10 +9,10 @@ import msgspec
 
 
 class BindRecord(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True):
-    """单个场景内一条 Steam 账号绑定记录；user_ref 为 None 表示独立监听号。"""
+    """单个场景内一条 Steam 账号绑定记录。"""
 
     steam_id: str
-    user_ref: str | None = None
+    user_ref: str
 
 
 class SceneConfig(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True):
@@ -20,6 +20,7 @@ class SceneConfig(msgspec.Struct, omit_defaults=True, forbid_unknown_fields=True
 
     play_enabled: bool = True
     library_enabled: bool = True
+    parent_scene_ref: str | None = None
     binds: list[BindRecord] = msgspec.field(default_factory=list)
     ignored_games: list[str] = msgspec.field(default_factory=list)
 
@@ -54,11 +55,10 @@ class PlayerSummary:
 
 @dataclass(frozen=True, slots=True)
 class TrackedPlayer:
-    """带游戏开始与停玩时间戳的玩家状态快照。"""
+    """带游戏开始时间戳的玩家状态快照。"""
 
     summary: PlayerSummary
     game_start_time: int | None = None
-    game_end_time: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +98,7 @@ class PlayerProfile:
     player_name: str
     description: str
     avatar: bytes
+    avatar_frame: bytes | None = None
     background: bytes | None = None
     recent_2_week_play_time: str | None = None
     games: list[RecentGame] = field(default_factory=list)
