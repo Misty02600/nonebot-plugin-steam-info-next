@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import time
@@ -905,6 +906,27 @@ class SteamAPIClient:
             await self._http.aclose()
         self._http = None
 
+    async def _reset_http(self, failed_client: httpx.AsyncClient) -> None:
+        """连接池耗尽时销毁失效的客户端实例，供后续请求重建。"""
+        if self._http is not failed_client:
+            return
+        self._http = None
+        if not failed_client.is_closed:
+            with contextlib.suppress(Exception):
+                await failed_client.aclose()
+
+    async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """发送 HTTP 请求；遇 httpcore 代理连接池死锁时销毁旧池并重建重试一次。"""
+        http = self._get_http()
+        try:
+            return await http.request(method, url, **kwargs)
+        except httpx.PoolTimeout:
+            logger.warning(
+                "HTTP 连接池超时（PoolTimeout），重建 AsyncClient 连接池后重试"
+            )
+            await self._reset_http(http)
+            return await self._get_http().request(method, url, **kwargs)
+
     async def get_player_summaries(
         self, steam_ids: Sequence[str]
     ) -> list[PlayerSummary]:
@@ -1140,7 +1162,8 @@ class SteamAPIClient:
 
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(
+                response = await self._request(
+                    "GET",
                     STEAM_STORE_APPDETAILS_URL,
                     params={"appids": cleaned, "cc": "cn", "l": "schinese"},
                 )
@@ -1213,7 +1236,8 @@ class SteamAPIClient:
             return None
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(
+                response = await self._request(
+                    "GET",
                     STEAM_STORE_SEARCH_URL,
                     params={"term": cleaned, "l": "schinese", "cc": "cn"},
                 )
@@ -1266,7 +1290,8 @@ class SteamAPIClient:
         headers = {"User-Agent": _WIKI_USER_AGENT}
         try:
             async with self._asset_semaphore:
-                wiki_resp = await self._get_http().get(
+                wiki_resp = await self._request(
+                    "GET",
                     ZH_WIKIPEDIA_API_URL,
                     params={
                         "action": "query",
@@ -1324,7 +1349,8 @@ class SteamAPIClient:
 
         try:
             async with self._asset_semaphore:
-                wd_resp = await self._get_http().get(
+                wd_resp = await self._request(
+                    "GET",
                     WIKIDATA_API_URL,
                     params={
                         "action": "wbgetentities",
@@ -1388,7 +1414,8 @@ class SteamAPIClient:
     async def _fetch_appdetails_raw(self, app_id: str) -> dict[str, Any] | None:
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(
+                response = await self._request(
+                    "GET",
                     STEAM_STORE_APPDETAILS_URL,
                     params={"appids": app_id, "cc": "cn", "l": "schinese"},
                 )
@@ -1421,7 +1448,8 @@ class SteamAPIClient:
         }
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(
+                response = await self._request(
+                    "GET",
                     STEAM_STORE_BROWSE_URL,
                     params={"input_json": json.dumps(query_payload)},
                 )
@@ -1462,7 +1490,8 @@ class SteamAPIClient:
         }
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(
+                response = await self._request(
+                    "GET",
                     STEAM_STORE_BROWSE_URL,
                     params={"input_json": json.dumps(query_payload)},
                 )
@@ -1566,7 +1595,8 @@ class SteamAPIClient:
     async def _fetch_current_players(self, app_id: str) -> int | None:
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(
+                response = await self._request(
+                    "GET",
                     STEAM_CURRENT_PLAYERS_URL,
                     params={"appid": app_id},
                 )
@@ -1593,7 +1623,8 @@ class SteamAPIClient:
 
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(
+                response = await self._request(
+                    "GET",
                     ITAD_LOOKUP_URL,
                     params={"appid": app_id, "key": api_key},
                 )
@@ -1641,7 +1672,8 @@ class SteamAPIClient:
         async def _get_overview() -> dict[str, Any] | None:
             try:
                 async with self._asset_semaphore:
-                    resp = await self._get_http().post(
+                    resp = await self._request(
+                        "POST",
                         ITAD_OVERVIEW_URL,
                         params={
                             "country": "CN",
@@ -1661,7 +1693,8 @@ class SteamAPIClient:
         async def _get_history() -> list[Any] | None:
             try:
                 async with self._asset_semaphore:
-                    resp = await self._get_http().get(
+                    resp = await self._request(
+                        "GET",
                         ITAD_HISTORY_URL,
                         params={
                             "id": uuid,
@@ -2000,7 +2033,8 @@ class SteamAPIClient:
         completed = False
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(
+                response = await self._request(
+                    "GET",
                     STEAM_MINIPROFILE_URL.format(account_id=account_id),
                     headers=_MINIPROFILE_HEADERS,
                 )
@@ -2116,8 +2150,8 @@ class SteamAPIClient:
 
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(
-                    f"https://steamcommunity.com/app/{cleaned}"
+                response = await self._request(
+                    "GET", f"https://steamcommunity.com/app/{cleaned}"
                 )
             if response.status_code != 200:
                 return None
@@ -2205,7 +2239,7 @@ class SteamAPIClient:
         for url in candidate_urls:
             try:
                 async with self._asset_semaphore:
-                    response = await self._get_http().get(url)
+                    response = await self._request("GET", url)
             except Exception as exc:
                 logger.debug(f"拉取远程图片失败 {url}: {exc!r}")
                 all_not_found = False
@@ -2232,7 +2266,8 @@ class SteamAPIClient:
         }
 
         try:
-            response = await self._get_http().get(
+            response = await self._request(
+                "GET",
                 f"https://steamcommunity.com/profiles/{steam_id}",
                 headers=headers,
             )
@@ -2471,7 +2506,6 @@ class SteamAPIClient:
         semaphore: asyncio.Semaphore | None = None,
     ) -> dict[str, Any] | None:
         """带瞬时故障重试与 Key 轮换的 Steam Web API JSON 请求。"""
-        http = self._get_http()
         retries = self._max_retries if max_retries is None else max_retries
 
         for api_key in self._api_keys:
@@ -2480,12 +2514,14 @@ class SteamAPIClient:
                 try:
                     if semaphore is not None:
                         async with semaphore:
-                            response = await http.get(
+                            response = await self._request(
+                                "GET",
                                 url,
                                 params={"key": api_key, **params},
                             )
                     else:
-                        response = await http.get(
+                        response = await self._request(
+                            "GET",
                             url,
                             params={"key": api_key, **params},
                         )
@@ -2616,7 +2652,7 @@ class SteamAPIClient:
 
         try:
             async with self._asset_semaphore:
-                response = await self._get_http().get(url)
+                response = await self._request("GET", url)
         except Exception as exc:
             logger.debug(f"拉取远程图片失败 {url}: {exc!r}")
             return default

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from collections.abc import Callable
@@ -2319,5 +2320,96 @@ async def test_store_detail_browse_fallback_unknown_language_and_profile_header_
         assert profile is not None
         assert [g.game_image for g in profile.games] == [b"img-a", b"img-b"]
         assert os.listdir(tmp_path) == []
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pool_timeout_resets_http_client_and_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """遇到 PoolTimeout 时关闭失效的 AsyncClient 并用新建连接池重试成功。"""
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+
+    seen_clients: list[httpx.AsyncClient] = []
+
+    async def fake_send(
+        self: httpx.AsyncClient, request: httpx.Request, **kwargs: object
+    ) -> httpx.Response:
+        seen_clients.append(self)
+        if len(seen_clients) == 1:
+            raise httpx.PoolTimeout("pool exhausted", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "response": {
+                    "players": [
+                        {
+                            "steamid": "76561198000000001",
+                            "personaname": "Recovered",
+                            "personastate": 1,
+                        }
+                    ]
+                }
+            },
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", fake_send)
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path)
+    try:
+        players = await client.get_player_summaries(["76561198000000001"])
+        assert len(players) == 1
+        assert players[0].persona_name == "Recovered"
+        assert len(seen_clients) == 2
+        assert seen_clients[0] is not seen_clients[1]
+        assert seen_clients[0].is_closed
+        assert not seen_clients[1].is_closed
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_pool_timeout_does_not_close_replacement_client(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """多个并发请求同时触发 PoolTimeout 时只关闭旧实例，不误关新重建的客户端。"""
+    from nonebot_plugin_steam_info_next.infra.steam_client import SteamAPIClient
+
+    client = SteamAPIClient(api_keys=["k1"], cache_dir=tmp_path)
+    first_client = client._get_http()
+    closed_clients: list[httpx.AsyncClient] = []
+    orig_aclose = httpx.AsyncClient.aclose
+
+    async def tracked_aclose(self: httpx.AsyncClient) -> None:
+        closed_clients.append(self)
+        await orig_aclose(self)
+
+    async def fake_send(
+        self: httpx.AsyncClient, request: httpx.Request, **kwargs: object
+    ) -> httpx.Response:
+        if self is first_client:
+            # 让多个并发任务同时停在旧客户端上再一起触发 PoolTimeout
+            await asyncio.sleep(0)
+            raise httpx.PoolTimeout("pool exhausted", request=request)
+        return httpx.Response(
+            200,
+            json={"response": {"players": []}},
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "aclose", tracked_aclose)
+    monkeypatch.setattr(httpx.AsyncClient, "send", fake_send)
+    try:
+        results = await asyncio.gather(
+            client.get_player_summaries(["76561198000000001"]),
+            client.get_player_summaries(["76561198000000002"]),
+            client.get_player_summaries(["76561198000000003"]),
+        )
+        assert results == [[], [], []]
+        assert closed_clients == [first_client]
+        assert client._http is not None
+        assert client._http is not first_client
+        assert not client._http.is_closed
     finally:
         await client.aclose()
