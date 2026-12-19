@@ -39,7 +39,7 @@ body {
 .parent-avatar {
   position: absolute;
   left: 16px;
-  top: 32px;
+  top: 24px;
   width: 72px;
   height: 72px;
   object-fit: cover;
@@ -48,7 +48,7 @@ body {
 .parent-name {
   position: absolute;
   left: 104px;
-  top: 44px;
+  top: 36px;
   right: 16px;
   font-size: 20px;
   font-weight: 700;
@@ -62,7 +62,7 @@ body {
 .parent-online {
   position: absolute;
   left: 104px;
-  top: 68px;
+  top: 60px;
   font-size: 18px;
   font-weight: 300;
   color: #4c91ac;
