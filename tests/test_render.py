@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -297,6 +299,7 @@ async def test_render_play_changes_supports_three_states_frames_and_fallback() -
 
 async def test_render_player_profile_official_steam_themes_and_fallback(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from nonebot_plugin_steam_info_next.infra import render as render_mod
     from nonebot_plugin_steam_info_next.infra.render import (
@@ -327,8 +330,11 @@ async def test_render_player_profile_official_steam_themes_and_fallback(
     assert _level_ring_color(30) == "#fecc23"
     assert _level_ring_color(130) == "#fecc23"
 
-    # 系统无可用中文字体时降级到内置默认字体，不崩溃
-    monkeypatch.setattr(render_mod, "_discover_system_font_files", lambda: [])
+    # 主字体为空且其余文件缺失时，仍能用内置字体渲染。
+    (tmp_path / "Fonts").mkdir()
+    (tmp_path / "Fonts" / "msyh.ttc").touch()
+    monkeypatch.setattr(render_mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setenv("WINDIR", str(tmp_path))
     renderer = SteamCardRenderer()
     captured: list[dict[str, object]] = []
     orig_render = renderer._render_sync
@@ -871,24 +877,84 @@ async def test_render_store_game_uses_latest_lowest_date_and_new_low_price(
     assert "史低 ¥45.6" in str(captured[-1]["chart_legend"])
 
 
-async def test_system_font_discovery_and_cjk_glyphs(tmp_path: Path) -> None:
+def test_linux_fontconfig_registers_distinct_fonts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from nonebot_plugin_steam_info_next.infra import render as render_mod
-    from nonebot_plugin_steam_info_next.infra.render import SteamCardRenderer
-    from nonebot_plugin_steam_info_next.models import StoreGameCardData, StoreGameDetail
 
-    # 1. 空文件或缺失字体路径会被安全跳过，不崩溃
-    empty_font = tmp_path / "empty.ttf"
-    empty_font.write_bytes(b"")
-    assert render_mod._load_font_resources([empty_font, tmp_path / "missing.ttf"]) == []
+    # 同一个字体文件可能同时匹配中文的不同字重和韩文。
+    matches = {
+        "sans-serif:lang=zh-cn": "cjk.ttc",
+        "sans-serif:lang=zh-cn:weight=bold": "cjk.ttc",
+        "sans-serif:lang=ko": "cjk.ttc",
+        "emoji": "emoji.ttf",
+        ":charset=1d509": "math.ttf",
+        ":charset=273f": "symbols.ttf",
+        "sans-serif:charset=1d00": "latin.ttf",
+    }
+    for name in set(matches.values()):
+        (tmp_path / name).write_bytes(name.encode())
 
-    # 2. 真实中文渲染回归：系统具备中文字体时，两个不同中文标题不应退化为相同豆腐块
-    sys_files = render_mod._discover_system_font_files()
-    if sys_files:
-        sys_renderer = SteamCardRenderer()
-        png_a = await sys_renderer.render_store_game(
+    def fc_match(args: list[str], **kwargs):
+        """模拟 fontconfig 输出，用文件内容标识实际注册的字体。"""
+        return SimpleNamespace(stdout=f"{tmp_path / matches[args[-1]]}\n")
+
+    monkeypatch.setattr(render_mod, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(render_mod.shutil, "which", lambda _: "/usr/bin/fc-match")
+    monkeypatch.setattr(render_mod.subprocess, "run", fc_match)
+    with patch.object(render_mod, "Renderer") as renderer:
+        _make_renderer()
+
+    fonts = renderer.call_args.kwargs["fonts"]
+    assert [(font.data, font.generic_family) for font in fonts] == [
+        (b"cjk.ttc", "sans-serif"),
+        (b"emoji.ttf", "emoji"),
+        (b"math.ttf", "sans-serif"),
+        (b"symbols.ttf", "sans-serif"),
+        (b"latin.ttf", "sans-serif"),
+    ]
+    assert fonts[2].name == fonts[3].name
+    assert len({font.name for font in fonts}) == 4
+
+
+async def test_system_fonts_render_distinct_glyphs() -> None:
+    from nonebot_plugin_steam_info_next.infra import render as render_mod
+    from nonebot_plugin_steam_info_next.models import (
+        FriendStatusItem,
+        StoreGameCardData,
+        StoreGameDetail,
+    )
+
+    with patch.object(render_mod, "Renderer", wraps=render_mod.Renderer) as factory:
+        renderer = _make_renderer()
+    families = {font.name for font in factory.call_args.kwargs["fonts"] or []}
+    if not families:
+        pytest.skip("系统未安装可用字体")
+
+    if "AppFont" in families:
+        png_a = await renderer.render_store_game(
             StoreGameCardData(detail=StoreGameDetail(app_id="1", name="黑神话悟空测试"))
         )
-        png_b = await sys_renderer.render_store_game(
+        png_b = await renderer.render_store_game(
             StoreGameCardData(detail=StoreGameDetail(app_id="1", name="天地玄黄宇宙洪"))
         )
         assert png_a != png_b
+
+    avatar = _sample_icon_bytes()
+
+    async def render_name(name: str) -> bytes:
+        """只改变昵称，比较等长文本是否渲染成相同的缺字方框。"""
+        return await renderer.render_friends_status(
+            avatar, "测试", [FriendStatusItem("1", avatar, name, "在线", 1)]
+        )
+
+    samples = {
+        "AppFallbackSymbol": ("𝔉𝔩𝔬𝔯", "𝔄𝔅𝔇𝔈"),
+        "AppFallbackCJK": ("한국어테스트", "가나다라마바"),
+        "AppFallbackEmoji": ("🌧️ 33m", "🔥 33m"),
+        "AppFallbackExt": ("ᴀʟɪᴄᴇ", "ғʟᴏʀᴇ"),
+    }
+    for family, (name_a, name_b) in samples.items():
+        if family in families:
+            assert await render_name(name_a) != await render_name(name_b), family

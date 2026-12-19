@@ -6,7 +6,14 @@ html,
 body {
   margin: 0;
   padding: 0;
-  font-family: "AppFont", sans-serif;
+  font-family:
+    "AppFont",
+    "AppFallbackCJK",
+    "AppFallbackEmoji",
+    "AppFallbackSymbol",
+    "AppFallbackExt",
+    sans-serif,
+    emoji;
   color: #ffffff;
 }
 

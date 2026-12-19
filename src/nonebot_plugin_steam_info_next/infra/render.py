@@ -10,12 +10,19 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from nonebot.log import logger
-from takumi_py import FontResource, ImageResource, Renderer, TemplateRenderer
+from takumi_py import (
+    FontResource,
+    GenericFontFamily,
+    ImageResource,
+    Renderer,
+    TemplateRenderer,
+)
 
 from ..models import (
     FriendStatusItem,
@@ -568,100 +575,225 @@ def build_price_chart_svg(
 
 
 _PRIMARY_FONT_FAMILY = "AppFont"
+_FALLBACK_CJK_FAMILY = "AppFallbackCJK"
+_FALLBACK_EMOJI_FAMILY = "AppFallbackEmoji"
+_FALLBACK_SYMBOL_FAMILY = "AppFallbackSymbol"
+_FALLBACK_EXT_FAMILY = "AppFallbackExt"
 _FONT_SUFFIXES = frozenset({".ttf", ".otf", ".ttc", ".otc", ".woff2", ".woff"})
 
 
-def _discover_system_font_files() -> list[Path]:
-    """按操作系统探测常见中文字体作为回退，Linux 优先复用 fontconfig（fc-match）。"""
+@dataclass(frozen=True, slots=True)
+class _FontFamilySpec:
+    """单个系统字体族的探测结果（主字体或分层回退字体）。"""
+
+    family: str
+    paths: tuple[Path, ...]
+    generic_family: GenericFontFamily
+
+
+def _take_unique_fonts(
+    candidates: Sequence[Path],
+    seen: set[Path],
+    *,
+    limit: int,
+) -> tuple[Path, ...]:
+    """筛选存在且未重复加载的合法字体路径，按需限制返回数量。"""
+    picked: list[Path] = []
+    for path in candidates:
+        if not path.is_file() or path.suffix.lower() not in _FONT_SUFFIXES:
+            continue
+        try:
+            key = path.resolve()
+        except OSError:
+            key = path
+        if key in seen:
+            continue
+        seen.add(key)
+        picked.append(path)
+        if len(picked) >= limit:
+            break
+    return tuple(picked)
+
+
+def _fc_match_font(fc_match: str, pattern: str) -> Path | None:
+    """调用 fontconfig 查询单个模式匹配到的字体文件路径，失败返回 None。"""
+    try:
+        proc = subprocess.run(
+            [fc_match, "-f", "%{file}\n", pattern],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    raw_path = proc.stdout.strip()
+    if not raw_path:
+        return None
+    candidate = Path(raw_path)
+    if candidate.is_file() and candidate.suffix.lower() in _FONT_SUFFIXES:
+        return candidate
+    return None
+
+
+def _discover_system_font_specs() -> list[_FontFamilySpec]:
+    """按中文、韩文、Emoji、符号和扩展拉丁字母的顺序选取系统字体。
+
+    不同用途的字体分族注册，避免干扰主字体的字重匹配。
+    彩色 Emoji 排在符号字体之前，优先使用彩色字形。
+    """
+    specs: list[_FontFamilySpec] = []
+    seen: set[Path] = set()
+    fc_match = None
     if sys.platform == "win32":
         fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-        yahei = [
-            path
-            for name in ("msyhl.ttc", "msyh.ttc", "msyhbd.ttc")
-            if (path := fonts_dir / name).is_file()
-        ]
-        if yahei:
-            return yahei
-        for name in ("simhei.ttf", "simsun.ttc", "Deng.ttf", "Dengb.ttf"):
-            if (path := fonts_dir / name).is_file():
-                return [path]
-        return []
+    elif sys.platform == "darwin":
+        fonts_dir = Path("/System/Library/Fonts")
+    else:
+        fonts_dir = Path("/usr/share/fonts")
+        fc_match = shutil.which("fc-match")
 
-    if sys.platform == "darwin":
-        for raw in (
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/Hiragino Sans GB.ttc",
-            "/System/Library/Fonts/STHeiti Medium.ttc",
-            "/System/Library/Fonts/STHeiti Light.ttc",
-            "/Library/Fonts/Arial Unicode.ttf",
-        ):
-            if (path := Path(raw)).is_file():
-                return [path]
-        return []
+    def add(
+        family: str,
+        *names: str,
+        limit: int = 1,
+        patterns: tuple[str, ...] = (),
+    ) -> bool:
+        """优先使用 fontconfig 的结果，未命中时查找常见路径，返回是否新增了字体族。"""
+        candidates: list[Path] = []
+        if fc_match:
+            for pattern in patterns:
+                path = _fc_match_font(fc_match, pattern)
+                if path is not None:
+                    candidates.append(path)
+        if candidates:
+            # 常规与粗体、花体与符号分别匹配，保留各自命中的字体。
+            limit = len(candidates)
+        else:
+            candidates = [fonts_dir / name for name in names]
+        paths = _take_unique_fonts(candidates, seen, limit=limit)
+        if not paths:
+            return False
 
-    # Linux / POSIX：优先通过 fontconfig 匹配简中无衬线常规与粗体字体。
-    fc_match = shutil.which("fc-match")
-    if fc_match:
-        found: list[Path] = []
-        seen: set[Path] = set()
-        for pattern in ("sans-serif:lang=zh-cn", "sans-serif:lang=zh-cn:weight=bold"):
-            try:
-                proc = subprocess.run(
-                    [fc_match, "-f", "%{file}\n", pattern],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                break
-            raw_path = proc.stdout.strip()
-            if raw_path:
-                candidate = Path(raw_path)
-                if (
-                    candidate.is_file()
-                    and candidate.suffix.lower() in _FONT_SUFFIXES
-                    and candidate not in seen
-                ):
-                    seen.add(candidate)
-                    found.append(candidate)
-        if found:
-            return found
-
-    for raw in (
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-    ):
-        if (path := Path(raw)).is_file():
-            return [path]
-    return []
-
-
-def _load_font_resources(font_files: Sequence[Path]) -> list[FontResource]:
-    """读取字体字节并注册为同一主字体族，由 takumi-py 自动识别文件内字重元数据。"""
-    resources: list[FontResource] = []
-    for path in font_files:
-        try:
-            data = path.read_bytes()
-        except OSError as exc:
-            logger.warning(f"读取字体文件 {path} 失败，已跳过: {exc!r}")
-            continue
-        if not data:
-            logger.warning(f"字体文件 {path} 为空，已跳过")
-            continue
-        resources.append(
-            FontResource(
-                data=data,
-                name=_PRIMARY_FONT_FAMILY,
-                generic_family="sans-serif",
-            )
+        generic: GenericFontFamily = (
+            "emoji" if family == _FALLBACK_EMOJI_FAMILY else "sans-serif"
         )
-    return resources
+        specs.append(_FontFamilySpec(family, paths, generic))
+        return True
+
+    if sys.platform == "win32":
+        if not add(
+            _PRIMARY_FONT_FAMILY, "msyhl.ttc", "msyh.ttc", "msyhbd.ttc", limit=3
+        ):
+            add(
+                _PRIMARY_FONT_FAMILY,
+                "simhei.ttf",
+                "simsun.ttc",
+                "Deng.ttf",
+                "Dengb.ttf",
+            )
+        add(_FALLBACK_CJK_FAMILY, "malgun.ttf", "gulim.ttc")
+        add(_FALLBACK_EMOJI_FAMILY, "seguiemj.ttf")
+        add(_FALLBACK_SYMBOL_FAMILY, "seguisym.ttf", "cambria.ttc")
+        add(_FALLBACK_EXT_FAMILY, "segoeui.ttf", "cambria.ttc", "arial.ttf")
+    elif sys.platform == "darwin":
+        add(
+            _PRIMARY_FONT_FAMILY,
+            "PingFang.ttc",
+            "Hiragino Sans GB.ttc",
+            "STHeiti Medium.ttc",
+            "STHeiti Light.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+        )
+        add(_FALLBACK_CJK_FAMILY, "AppleSDGothicNeo.ttc")
+        add(_FALLBACK_EMOJI_FAMILY, "Apple Color Emoji.ttc")
+        add(
+            _FALLBACK_SYMBOL_FAMILY,
+            "Apple Symbols.ttf",
+            "Supplemental/STIXTwoMath.otf",
+            "Supplemental/STIXGeneral.otf",
+            limit=2,
+        )
+        add(_FALLBACK_EXT_FAMILY, "HelveticaNeue.ttc", "Supplemental/Arial.ttf")
+    else:
+        noto_cjk = (
+            "opentype/noto/NotoSansCJK-Regular.ttc",
+            "noto-cjk/NotoSansCJK-Regular.ttc",
+            "google-noto-cjk/NotoSansCJK-Regular.ttc",
+        )
+        add(
+            _PRIMARY_FONT_FAMILY,
+            *noto_cjk,
+            "truetype/wqy/wqy-zenhei.ttc",
+            "truetype/wqy/wqy-microhei.ttc",
+            "wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "truetype/droid/DroidSansFallbackFull.ttf",
+            patterns=("sans-serif:lang=zh-cn", "sans-serif:lang=zh-cn:weight=bold"),
+        )
+        add(
+            _FALLBACK_CJK_FAMILY,
+            *noto_cjk,
+            "truetype/nanum/NanumGothic.ttf",
+            patterns=("sans-serif:lang=ko",),
+        )
+        add(
+            _FALLBACK_EMOJI_FAMILY,
+            "truetype/noto/NotoColorEmoji.ttf",
+            "noto-emoji/NotoColorEmoji.ttf",
+            "google-noto-emoji/NotoColorEmoji.ttf",
+            "truetype/twemoji/TwemojiMozilla.ttf",
+            patterns=("emoji",),
+        )
+        add(
+            _FALLBACK_SYMBOL_FAMILY,
+            "truetype/noto/NotoSansMath-Regular.ttf",
+            "opentype/noto/NotoSansMath-Regular.ttf",
+            "truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "opentype/noto/NotoSansSymbols2-Regular.ttf",
+            "truetype/ancient-scripts/Symbola_hint.ttf",
+            "truetype/ancient-scripts/Symbola.ttf",
+            "truetype/dejavu/DejaVuSans.ttf",
+            patterns=(":charset=1d509", ":charset=273f"),
+            limit=2,
+        )
+        add(
+            _FALLBACK_EXT_FAMILY,
+            "truetype/dejavu/DejaVuSans.ttf",
+            "truetype/liberation/LiberationSans-Regular.ttf",
+            "truetype/noto/NotoSans-Regular.ttf",
+            patterns=("sans-serif:charset=1d00",),
+        )
+    return specs
+
+
+def _load_font_resources(
+    font_specs: Sequence[_FontFamilySpec],
+) -> tuple[list[FontResource], list[str]]:
+    """按分层字体规格读取字节并注册对应字体族，返回成功加载的资源与有效族名列表。"""
+    resources: list[FontResource] = []
+    loaded_families: list[str] = []
+    for spec in font_specs:
+        loaded_any = False
+        for path in spec.paths:
+            try:
+                data = path.read_bytes()
+            except OSError as exc:
+                logger.warning(f"读取字体文件 {path} 失败，已跳过: {exc!r}")
+                continue
+            if not data:
+                logger.warning(f"字体文件 {path} 为空，已跳过")
+                continue
+            resources.append(
+                FontResource(
+                    data=data,
+                    name=spec.family,
+                    generic_family=spec.generic_family,
+                )
+            )
+            loaded_any = True
+        if loaded_any:
+            loaded_families.append(spec.family)
+    return resources, loaded_families
 
 
 class SteamCardRenderer:
@@ -672,15 +804,15 @@ class SteamCardRenderer:
     """
 
     def __init__(self) -> None:
-        font_files = _discover_system_font_files()
-        if not font_files:
+        font_specs = _discover_system_font_specs()
+        fonts, loaded_families = _load_font_resources(font_specs)
+        if _PRIMARY_FONT_FAMILY not in loaded_families:
             logger.warning(
                 "未找到可用系统中文字体，中文可能显示异常；Linux 请安装中文字体（如 fonts-noto-cjk）"
             )
-        fonts = _load_font_resources(font_files)
-        self._font_families = (
-            [_PRIMARY_FONT_FAMILY, "sans-serif"] if fonts else ["sans-serif"]
-        )
+        self._font_families = [*loaded_families, "sans-serif"]
+        if _FALLBACK_EMOJI_FAMILY in loaded_families:
+            self._font_families.append("emoji")
         self._renderer = Renderer(
             load_default_fonts=True,
             fonts=fonts or None,
