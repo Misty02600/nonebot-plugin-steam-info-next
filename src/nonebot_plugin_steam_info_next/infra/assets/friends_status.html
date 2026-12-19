@@ -30,24 +30,24 @@
         {% endif %}
       </div>
       {% for row in section.rows %}
-      <div class="friend-row{% if row.gaming_layout %} friend-row-gaming{% if row.has_rich_presence %} friend-row-gaming-rich{% endif %}{% else %} friend-row-regular{% endif %}">
+      <div class="friend-row{% if row.gaming_layout %} friend-row-gaming{% else %} friend-row-regular{% endif %}">
         {% if row.gaming_layout and row.game_icon_src %}
-        <img class="game-icon{% if row.has_rich_presence %} game-icon-rich{% endif %}" src="{{ row.game_icon_src }}" alt="" />
+        <img class="game-icon" src="{{ row.game_icon_src }}" alt="" />
         {% endif %}
 
         {% if row.accent_bar_class %}
           {% if row.accent_bar_dashed %}
-          <div class="accent-bar accent-bar-dashed {% if row.gaming_layout %}accent-bar-pos-gaming{% if row.has_rich_presence %} accent-bar-pos-gaming-rich{% endif %}{% else %}accent-bar-pos-regular{% endif %}">
+          <div class="accent-bar accent-bar-dashed {% if row.gaming_layout %}accent-bar-pos-gaming{% else %}accent-bar-pos-regular{% endif %}">
             {% for _ in range(8) %}
             <div class="accent-bar-dash {{ row.accent_bar_class }}"></div>
             {% endfor %}
           </div>
           {% else %}
-          <div class="accent-bar {% if row.gaming_layout %}accent-bar-pos-gaming{% if row.has_rich_presence %} accent-bar-pos-gaming-rich{% endif %}{% else %}accent-bar-pos-regular{% endif %} {{ row.accent_bar_class }}"></div>
+          <div class="accent-bar {% if row.gaming_layout %}accent-bar-pos-gaming{% else %}accent-bar-pos-regular{% endif %} {{ row.accent_bar_class }}"></div>
           {% endif %}
         {% endif %}
 
-        <div class="avatar-slot{% if row.gaming_layout %} avatar-slot-gaming{% if row.has_rich_presence %} avatar-slot-gaming-rich{% endif %}{% else %} avatar-slot-regular{% endif %}">
+        <div class="avatar-slot{% if row.gaming_layout %} avatar-slot-gaming{% else %} avatar-slot-regular{% endif %}">
           <img class="avatar-img" src="{{ row.avatar_src }}" alt="" />
           {% if row.avatar_frame_src %}
           <img class="avatar-frame" src="{{ row.avatar_frame_src }}" alt="" />

@@ -15,13 +15,13 @@ body {
 .friends-card {
   display: flex;
   flex-direction: column;
-  width: 460px;
+  width: 400px;
   background-color: #1e2024;
 }
 
 .parent-header {
   position: relative;
-  width: 460px;
+  width: 400px;
   height: 120px;
   overflow: hidden;
   background-color: #212b38;
@@ -31,7 +31,7 @@ body {
   position: absolute;
   left: 0;
   top: 0;
-  width: 460px;
+  width: 400px;
   height: 120px;
   object-fit: cover;
 }
@@ -73,7 +73,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  width: 460px;
+  width: 400px;
   height: 50px;
   padding-left: 24px;
   background-color: #434953;
@@ -93,7 +93,7 @@ body {
 .section {
   display: flex;
   flex-direction: column;
-  width: 460px;
+  width: 400px;
   padding-bottom: 16px;
 }
 
@@ -150,15 +150,11 @@ body {
 
 .friend-row {
   position: relative;
-  width: 460px;
+  width: 400px;
 }
 
 .friend-row-gaming {
   height: 78px;
-}
-
-.friend-row-gaming-rich {
-  height: 90px;
 }
 
 .friend-row-regular {
@@ -175,10 +171,6 @@ body {
   object-fit: cover;
 }
 
-.game-icon-rich {
-  top: 28px;
-}
-
 .avatar-slot {
   position: absolute;
   z-index: 2;
@@ -192,10 +184,6 @@ body {
 .avatar-slot-gaming {
   left: 60px;
   top: 10px;
-}
-
-.avatar-slot-gaming-rich {
-  top: 16px;
 }
 
 .avatar-slot-regular {
@@ -222,7 +210,7 @@ body {
   position: absolute;
   z-index: 1;
   width: 3px;
-  height: 54px;
+  height: 52px;
 }
 
 .accent-bar-dashed {
@@ -234,22 +222,17 @@ body {
 
 .accent-bar-dash {
   width: 3px;
-  height: 4.5px;
-  flex-shrink: 0;
+  flex: 1;
 }
 
 .accent-bar-pos-gaming {
   left: 116px;
-  top: 12px;
-}
-
-.accent-bar-pos-gaming-rich {
-  top: 18px;
+  top: 13px;
 }
 
 .accent-bar-pos-regular {
   left: 78px;
-  top: 7px;
+  top: 8px;
 }
 
 .accent-bar-gaming {
@@ -283,9 +266,18 @@ body {
 
 .friend-text-gaming-rich {
   top: 12px;
-  height: 66px;
-  justify-content: space-between;
+  height: 60px;
+  justify-content: flex-start;
   gap: 0;
+}
+
+.friend-text-gaming-rich .friend-name-gaming {
+  line-height: 1.12;
+}
+
+.friend-text-gaming-rich .friend-detail-gaming {
+  margin-top: 2px;
+  line-height: 1.12;
 }
 
 .friend-text-regular {
@@ -333,6 +325,7 @@ body {
 
 .friend-detail-gaming {
   font-size: 16px;
+  -webkit-text-stroke: 0.25px currentColor;
 }
 
 .friend-detail-regular {
@@ -342,10 +335,11 @@ body {
 .friend-rich-presence {
   width: 100%;
   min-width: 0;
-  font-size: 14px;
+  margin-top: 1px;
+  font-size: 15px;
   font-weight: 400;
-  color: #78a04b;
-  line-height: 1.15;
+  color: #62813b;
+  line-height: 1.12;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -366,7 +360,7 @@ body {
 }
 
 .detail-gaming {
-  color: #8ebe56;
+  color: #91c257;
 }
 
 .name-online {

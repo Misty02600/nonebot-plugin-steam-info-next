@@ -100,7 +100,7 @@ async def test_render_friends_status_covers_all_sections(
 
     png = await renderer.render_friends_status(avatar, "测试 QQ 群", friends)
     w_rich, h_rich = _png_size(png)
-    assert w_rich == 920
+    assert w_rich == 800
     assert len(png) > 1000
 
     sections = captured[-1]["sections"]
@@ -166,19 +166,20 @@ async def test_render_friends_status_covers_all_sections(
         for r in sections[2]["rows"]
     ] == [("Dave", None, False, None)]
 
-    # 去掉唯一一条 rich_presence 后，画布逻辑高度恰好减少 12px（90px -> 78px，2x DPR 差 24px；同时证明超长文本未换行）
+    # 详细状态显示在第三行，不额外撑高游戏中的好友行。
     friends[0].rich_presence = None
     png_plain = await renderer.render_friends_status(avatar, "测试 QQ 群", friends)
     w_plain, h_plain = _png_size(png_plain)
-    assert w_plain == 920
-    assert h_rich - h_plain == 24
+    assert w_plain == 800
+    assert h_rich == h_plain
+    assert png != png_plain
 
     # collapse_non_gaming=True：仅展开「游戏中」，在线与离线折叠为单行计数底栏，画布显著更短
     png_collapsed = await renderer.render_friends_status(
         avatar, "测试 QQ 群", friends, collapse_non_gaming=True
     )
     w_col, h_col = _png_size(png_collapsed)
-    assert w_col == 920
+    assert w_col == 800
     assert h_col < h_plain
     col_sections = captured[-1]["sections"]
     assert isinstance(col_sections, list)
@@ -196,7 +197,7 @@ async def test_render_friends_status_covers_all_sections(
     png_no_gaming = await renderer.render_friends_status(
         avatar, "测试 QQ 群", non_gaming, collapse_non_gaming=True
     )
-    assert _png_size(png_no_gaming)[0] == 920
+    assert _png_size(png_no_gaming)[0] == 800
     assert [
         (s["title"], s["collapsed"], len(s["rows"]))
         for s in captured[-1]["sections"]  # type: ignore[index]
@@ -218,7 +219,7 @@ async def test_render_friends_status_covers_all_sections(
         ],
         collapse_non_gaming=True,
     )
-    assert _png_size(png_empty_avatar)[0] == 920
+    assert _png_size(png_empty_avatar)[0] == 800
     assert (
         captured[-1]["sections"][0]["rows"][0]["avatar_src"]  # type: ignore[index]
         == "asset://unknown_avatar.jpg"
